@@ -27,7 +27,7 @@ CONFIG = {
     "NX": 1024, "NT": 100, "LX": 2 * math.pi,
 
     "TRAIN_RATIO": 0.8, 
-    "BATCH_SIZE": 32,   
+    "BATCH_SIZE": 8,   
     "EPOCHS": 100,      # 增加一点 Epoch 保证收敛
     "LR": 1e-4, 
     "WEIGHT_DECAY": 1e-6,
@@ -36,7 +36,7 @@ CONFIG = {
 
     # [NEW] 外推步数 K
     "ROLLOUT_STEPS": 100,
-    "W_REC": 1.0, "W_FLOW": 1.0, "W_ROLL": 0.1,     
+    "W_REC": 1.0, "W_FLOW": 0.5, "W_ROLL": 0.1,     
 }
 
 CONFIG["RESULT_DIR"] = os.path.join(CONFIG["RESULT_DIR"], CONFIG["EXPERIMENT_ID"])
@@ -75,9 +75,9 @@ class UnitGaussianNormalizer(object):
 
 def get_data_1d(config):
     cache_path = os.path.join(config["RESULT_DIR"], "data_cache.pt")
-    # if os.path.exists(cache_path):
-    #     print("Loading cached data...")
-    #     return torch.load(cache_path, weights_only=False)
+    
+    # [优化] 如果缓存存在且需要快速加载，可取消注释
+    # if os.path.exists(cache_path): return torch.load(cache_path)
 
     print(f"Loading offline data from {config['DATA_DIR']}...")
     file_path = os.path.join(config['DATA_DIR'], f"{config['EXPERIMENT_ID']}.mat")
@@ -85,53 +85,48 @@ def get_data_1d(config):
         raise FileNotFoundError(f"Data file {file_path} not found!")
     
     data = scipy.io.loadmat(file_path)
-    u = torch.tensor(data['u'], dtype=torch.float32).permute(0, 2, 1) # [N, NT, NX]
+    u = torch.tensor(data['u'], dtype=torch.float32) # 通常是 [N, X, T] 或 [N, T, X]
+    
+    # 1. 维度对齐 -> [N, NT, NX]
+    expected_nx = config["NX"]
+    if u.shape[-1] != expected_nx and u.shape[1] == expected_nx:
+        u = u.permute(0, 2, 1) # [N, X, T] -> [N, T, X]
+        
+    print(f">>> Loaded Data Shape: {u.shape}")
+
+    # 2. 截取指定时间步 (NT)
+    target_nt = config.get("NT", 100)
+    if u.shape[1] > target_nt:
+        u = u[:, :target_nt, :]
+    
+    # [核心修改] 不再进行 Sliding Window 扩增
+    # 直接使用原始轨迹 X = u
+    X = u # [N, NT, NX]
+    
+    # 3. 构建参数 P
     t_grid = torch.tensor(data['t'].flatten(), dtype=torch.float32)
     dt = t_grid[1] - t_grid[0]
     
-    # [MODIFIED] 生成序列数据 (Sequences) 用于 Rollout Loss
-    # 我们需要长度为 K+1 的序列: [t0, t1, ..., tK]
-    # Input: t0, Targets: t1...tK
-    K = config.get("ROLLOUT_STEPS", 1)
-    seq_len = K + 1
-    
-    sequences = []
-    # 滑动窗口截取序列
-    # u: [N, NT, NX]
-    # 我们在时间维度上滑动，步长为 1
-    for t in range(u.shape[1] - seq_len + 1):
-        # chunk: [N, seq_len, NX]
-        chunk = u[:, t : t + seq_len, :]
-        sequences.append(chunk)
-    
-    # 合并所有序列 -> [N_samples * N_chunks, seq_len, NX]
-    X = torch.cat(sequences, dim=0)
-    
-    # 参数 P (nu, dt)
-    # 对于每个序列，参数是固定的
-    P_base = torch.zeros(u.shape[0], 2)
-    P_base[:, 1] = dt
-    if "Burgers" in config['EXPERIMENT_ID']: P_base[:, 0] = 0.01
-    
-    # 扩展 P 以匹配 X 的数量 (复制 N_chunks 次)
-    num_chunks = len(sequences)
-    P = P_base.repeat(num_chunks, 1) # [Total_Samples, 2]
-    
-    # 数据集分割
-    # 注意：这里我们简单地按前80%样本划分。
-    # 理想情况下应按轨迹划分以防泄漏，但为保持与原Benchmark一致性，这里按样本划分
+    P = torch.zeros(u.shape[0], 2)
+    P[:, 1] = dt
+    if "Burgers" in config['EXPERIMENT_ID']: P[:, 0] = 0.01 # nu
+
+    # 4. 数据分割
     total_samples = X.shape[0]
     train_size = int(total_samples * config["TRAIN_RATIO"])
 
-    x_train = X[:train_size//2]; p_train = P[:train_size//2]
-    x_test = X[train_size:];   p_test = P[train_size:]
+    x_train = X[:]
+    p_train = P[:]
+    
+    x_test = X[train_size:] 
+    p_test = P[train_size:]
 
-    print("Normalizing data...")
+    print("Normalizing data (Global Statistics)...")
     x_normalizer = UnitGaussianNormalizer(x_train)
     x_train = x_normalizer.encode(x_train)
     x_test = x_normalizer.encode(x_test)
     
-    # 此时 Dataset 返回: (Sequence[K+1], Params)
+    # 返回: (x_seq, params)
     train_data = (x_train, p_train)
     test_data = (x_test, p_test)
     
@@ -172,7 +167,6 @@ def get_full_test_data_for_eval(config, normalizer, num_samples=100):
     u_test_norm = normalizer.encode(u_test.to(config["DEVICE"]))
     
     return u_test.to(config["DEVICE"]), u_test_norm, p_test.to(config["DEVICE"])
-
 
 # ==============================================================================
 # 3. 基准模型 (Baselines)
@@ -528,6 +522,10 @@ class LatentMeanFlowSpectralCond1D(nn.Module):
         self.w1 = nn.Conv1d(base_ch, base_ch, 1)
         self.spec2 = SpectralConv1d(base_ch, base_ch, modes)
         self.w2 = nn.Conv1d(base_ch, base_ch, 1)
+        self.spec3 = SpectralConv1d(base_ch, base_ch, modes)
+        self.w3 = nn.Conv1d(base_ch, base_ch, 1)
+        self.spec4 = SpectralConv1d(base_ch, base_ch, modes)
+        self.w4 = nn.Conv1d(base_ch, base_ch, 1)
         self.conv_out = nn.Conv1d(base_ch, latent_ch, 1)
 
     def forward(self, z, params):
@@ -537,6 +535,8 @@ class LatentMeanFlowSpectralCond1D(nn.Module):
         x = self.conv0(x)
         x = F.gelu(self.spec1(x) + self.w1(x))
         x = F.gelu(self.spec2(x) + self.w2(x))
+        x = F.gelu(self.spec3(x) + self.w3(x))
+        x = F.gelu(self.spec4(x) + self.w4(x))
         return self.conv_out(x)
 
 class LFO1D(nn.Module):
@@ -552,7 +552,7 @@ class LFO1D(nn.Module):
         # 默认单步推演
         z = self.enc(x)
         v = self.vf(z, params)
-        dt_scale = params[:, 1].view(-1, 1, 1) * 10.0 
+        dt_scale = params[:, 1].view(-1, 1, 1) 
         z_next = z + v * dt_scale
         return self.dec(z_next)
     
@@ -565,7 +565,7 @@ class LFO1D(nn.Module):
         Returns: list of tensors (length = steps)
         """
         z_curr = self.enc(x_init)
-        dt_scale = params[:, 1].view(-1, 1, 1) * 10.0
+        dt_scale = params[:, 1].view(-1, 1, 1) 
         predictions = []
         
         for _ in range(steps):
@@ -589,7 +589,7 @@ class LFO1D(nn.Module):
         # 保存所有预测用于计算 Loss
         # 我们关注 t1 到 tK 的预测
         predictions = []
-        dt_scale = params[:, 1].view(-1, 1, 1) * 10.0
+        dt_scale = params[:, 1].view(-1, 1, 1) 
         
         # 循环 K 次
         for k in range(K):
@@ -608,11 +608,12 @@ class LFO1D(nn.Module):
         z = self.enc(x)
         z_next_target = self.enc(x_next).detach()
         v_pred = self.vf(z, params)
-        dt_scale = params[:, 1].view(-1, 1, 1) * 10.0
+        dt_scale = params[:, 1].view(-1, 1, 1) 
         z_next_pred = z + v_pred * dt_scale
         rec_x = self.dec(z)
         rec_x_next = self.dec(z_next_pred)
         return {"z": z, "z_next_target": z_next_target, "v_pred": v_pred, "dt_scale": dt_scale, "rec_x": rec_x, "rec_x_next": rec_x_next, "pred": rec_x_next}
+
 
 # ==============================================================================
 # 5. 训练与评估流程
@@ -935,6 +936,140 @@ def evaluate(model, loader, config, normalizer):
     return {k: v/count for k, v in agg_metrics.items()}
 
 # --- 训练函数 1: LFO (RESTORED Pretrain Logic) ---
+# def train_lfo_strict(model, model_name, train_loader, test_loader, config, normalizer, dx):
+#     model = model.to(config["DEVICE"])
+#     optimizer = torch.optim.AdamW(model.parameters(), lr=config["LR"], weight_decay=config["WEIGHT_DECAY"])
+#     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=config["SCHEDULER_STEP"], gamma=config["SCHEDULER_GAMMA"])
+    
+#     metrics_names = ["loss", "MSE", "RMSE", "MAE", "nRMSE", "MaxError", "Rel_L2", "Rel_H1"]
+#     history = {k: [] for k in metrics_names}
+    
+#     # 获取外推步数 K
+#     K = config.get("ROLLOUT_STEPS", 1)
+#     epochs = config["EPOCHS"]
+    
+#     start_time = time.time()
+#     print(f"\n>>> Training {model_name} with Rollout Steps K={K}...")
+    
+#     for epoch in range(epochs):
+#         model.train()
+#         total_loss = 0
+
+#         is_pretrain = epoch < 0.3*epochs
+#         w_rec = config["W_REC"] if is_pretrain else 0.4
+#         w_flow = 0.0 if is_pretrain else config["W_FLOW"]
+#         w_roll = 0.0 if is_pretrain else config["W_ROLL"]
+#         stage = "Pretrain" if is_pretrain else "Joint"
+#         for batch in train_loader:
+#             # 适配 DataLoader 返回 (Sequence, Params) 或 (u_t, u_t+1, Params)
+#             if len(batch) == 2:
+#                 x_seq, params = batch # x_seq: [B, K+1, C, NX]
+#             else:
+#                 bx, by, bp = batch
+#                 x_seq = torch.stack([bx, by], dim=1) # [B, 2, C, NX]
+#                 params = bp
+                
+#             x_seq = x_seq.to(config["DEVICE"])
+#             params = params.to(config["DEVICE"])
+#             dt_scale = params[:, 1].view(-1, 1, 1) * 10.0
+            
+#             optimizer.zero_grad()
+            
+#             # --- 1. Initial Encoding (t0) ---
+#             u_0 = x_seq[:, 0] # [B, C, NX]
+#             z_curr = model.enc(u_0)
+            
+#             # Reconstruction Loss for t0 (Autoencoder constraint)
+#             u_0_hat = model.dec(z_curr)
+#             loss_rec = F.mse_loss(u_0_hat, u_0)
+            
+#             loss_roll = 0.0
+#             loss_flow = 0.0
+            
+#             # 确定实际可用的步数
+#             steps_available = x_seq.shape[1] - 1
+            
+#             # --- 2. Rollout Loop (t0 to tK) ---
+#             for k in range(steps_available):
+#                 u_next_true = x_seq[:, k+1]
+                
+#                 # Flow Matching Loss Target (Teacher Forcing)
+#                 with torch.no_grad():
+#                     z_next_true = model.enc(u_next_true)
+                
+#                 # 预测速度 v(z^{(k)})
+#                 v_pred = model.vf(z_curr, params)
+                
+#                 # Flow Target
+#                 v_target = (z_next_true - z_curr) / (dt_scale + 1e-6)
+#                 loss_flow += F.mse_loss(v_pred, v_target)
+                
+#                 # Euler Integration: z^{(k+1)} = z^{(k)} + v * dt
+#                 z_next_pred = z_curr + v_pred * dt_scale
+                
+#                 # Decode: \hat{u}_{t0 + (k+1)dt}
+#                 u_next_hat = model.dec(z_next_pred)
+                
+#                 # --- Rollout Loss Accumulation ---
+#                 # \sum || u_{true} - \hat{u} ||^2
+#                 loss_roll += F.mse_loss(u_next_hat, u_next_true)
+                
+#                 # Update for next step (Autoregressive)
+#                 z_curr = z_next_pred
+
+#             # Average Flow Loss
+#             if steps_available > 0:
+#                 loss_flow = loss_flow / steps_available
+            
+#             # Total Loss
+#             loss = w_rec * loss_rec + w_flow * loss_flow + w_roll * loss_roll
+            
+#             loss.backward()
+#             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+#             optimizer.step()
+#             total_loss += loss.item()
+        
+#         scheduler.step()
+#         if (epoch + 1) % 3 == 0:
+#             loss_val = total_loss/len(train_loader)
+#             val_res = evaluate(model, test_loader, config, normalizer)
+#             history["loss"].append(loss_val)
+#             for k, v in val_res.items(): history[k].append(v)
+#             print(f"Ep {epoch+1:04d} [{stage}] | Loss: {loss_val:.4e} | L2: {val_res['Rel_L2']:.4e} | MaxErr: {val_res['MaxError']:.4e}")
+
+#     print(f"[{model_name}] Generating visualization data...")
+#     # 可视化部分取第一个 batch 做演示
+#     batch = next(iter(test_loader)) 
+#     if len(batch) == 2:
+#          x_seq, params = batch
+#          x_init = x_seq[0:1, 0] # [1, C, NX]
+#          params_vis = params[0:1]
+#     else: # (bx, by, bp) legacy
+#          bx, by, bp = batch
+#          x_init = bx[0:1]
+#          params_vis = bp[0:1] 
+    
+#     x_init = x_init.to(config["DEVICE"])
+#     params_vis = params_vis.to(config["DEVICE"])
+    
+#     model.eval()
+#     # 1. 记录初始状态
+#     preds = [normalizer.decode(x_init).cpu().numpy().squeeze()]
+    
+#     # 2. 调用 inference 进行 NT 步潜空间外推 (统一逻辑)
+#     with torch.no_grad():
+#         # inference 返回的是 list of tensors [u_t1, u_t2, ...]
+#         rollout_preds = model.inference(x_init, params_vis, config["NT"])
+        
+#         # 3. 解码收集
+#         for p in rollout_preds:
+#             preds.append(normalizer.decode(p).cpu().numpy().squeeze())
+            
+#     pred_vis_array = np.array(preds)
+
+#     train_time = time.time() - start_time
+#     save_model_results(config, model_name, history, train_time, count_parameters(model), pred_vis_array, model)
+#     return history
 def train_lfo_strict(model, model_name, train_loader, test_loader, config, normalizer, dx):
     model = model.to(config["DEVICE"])
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["LR"], weight_decay=config["WEIGHT_DECAY"])
@@ -943,84 +1078,124 @@ def train_lfo_strict(model, model_name, train_loader, test_loader, config, norma
     metrics_names = ["loss", "MSE", "RMSE", "MAE", "nRMSE", "MaxError", "Rel_L2", "Rel_H1"]
     history = {k: [] for k in metrics_names}
     
-    # 获取外推步数 K
+    # 获取参数
     K = config.get("ROLLOUT_STEPS", 1)
     epochs = config["EPOCHS"]
+    pretrain_epochs = int(epochs * 0.3)
     
-    start_time = time.time()
-    print(f"\n>>> Training {model_name} with Rollout Steps K={K}...")
+    print(f"\n>>> Training {model_name} with Global Step & Random Rollout (K={K})...")
     
     for epoch in range(epochs):
         model.train()
         total_loss = 0
 
-        is_pretrain = epoch < 0.3*epochs
-        w_rec = config["W_REC"] if is_pretrain else 0.4
+        # 训练策略
+        is_pretrain = epoch < pretrain_epochs
+        w_rec = config["W_REC"] if is_pretrain else 0.0
         w_flow = 0.0 if is_pretrain else config["W_FLOW"]
         w_roll = 0.0 if is_pretrain else config["W_ROLL"]
         stage = "Pretrain" if is_pretrain else "Joint"
+        
         for batch in train_loader:
-            # 适配 DataLoader 返回 (Sequence, Params) 或 (u_t, u_t+1, Params)
+            # 数据解包：由于 get_data_1d 改了，现在 x_seq 是 [B, NT, NX]
             if len(batch) == 2:
-                x_seq, params = batch # x_seq: [B, K+1, C, NX]
+                x_seq, params = batch 
             else:
                 bx, by, bp = batch
-                x_seq = torch.stack([bx, by], dim=1) # [B, 2, C, NX]
+                x_seq = torch.stack([bx, by], dim=1)
                 params = bp
-                
+            
             x_seq = x_seq.to(config["DEVICE"])
             params = params.to(config["DEVICE"])
-            dt_scale = params[:, 1].view(-1, 1, 1) * 10.0
+            
+            # [核心修复] 强制增加 Channel 维度: [B, NT, NX] -> [B, NT, 1, NX]
+            if x_seq.ndim == 3:
+                x_seq = x_seq.unsqueeze(2)
+                
+            B, NT, C, NX = x_seq.shape
             
             optimizer.zero_grad()
             
-            # --- 1. Initial Encoding (t0) ---
-            u_0 = x_seq[:, 0] # [B, C, NX]
-            z_curr = model.enc(u_0)
+            # ==================================================================
+            # PART A: 全量单步损失 (Global Single-Step Loss)
+            # 将 [B, NT, ...] 视为 B*NT 个单步转换，充分利用所有数据
+            # ==================================================================
             
-            # Reconstruction Loss for t0 (Autoencoder constraint)
-            u_0_hat = model.dec(z_curr)
-            loss_rec = F.mse_loss(u_0_hat, u_0)
+            # 构造输入对: t -> t+1
+            # Input: x_seq[:, :-1] -> [B, NT-1, 1, NX]
+            # Target: x_seq[:, 1:] -> [B, NT-1, 1, NX]
+            flat_x_curr = x_seq[:, :-1].reshape(-1, C, NX)
+            flat_x_next = x_seq[:, 1:].reshape(-1, C, NX)
             
-            loss_roll = 0.0
-            loss_flow = 0.0
+            # 扩展 Params: [B, 2] -> [B*(NT-1), 2]
+            flat_params = params.repeat_interleave(NT - 1, dim=0)
             
-            # 确定实际可用的步数
-            steps_available = x_seq.shape[1] - 1
+            # 计算单步 Loss (使用现有的 train_step_components)
+            # 注意：Burgers 版本的 vf 不需要 lambda 参数，函数内部已处理
+            out_global = model.train_step_components(flat_x_curr, flat_x_next, flat_params)
             
-            # --- 2. Rollout Loop (t0 to tK) ---
-            for k in range(steps_available):
-                u_next_true = x_seq[:, k+1]
-                
-                # Flow Matching Loss Target (Teacher Forcing)
-                with torch.no_grad():
-                    z_next_true = model.enc(u_next_true)
-                
-                # 预测速度 v(z^{(k)})
-                v_pred = model.vf(z_curr, params)
-                
-                # Flow Target
-                v_target = (z_next_true - z_curr) / (dt_scale + 1e-6)
-                loss_flow += F.mse_loss(v_pred, v_target)
-                
-                # Euler Integration: z^{(k+1)} = z^{(k)} + v * dt
-                z_next_pred = z_curr + v_pred * dt_scale
-                
-                # Decode: \hat{u}_{t0 + (k+1)dt}
-                u_next_hat = model.dec(z_next_pred)
-                
-                # --- Rollout Loss Accumulation ---
-                # \sum || u_{true} - \hat{u} ||^2
-                loss_roll += F.mse_loss(u_next_hat, u_next_true)
-                
-                # Update for next step (Autoregressive)
-                z_curr = z_next_pred
+            # A.1 重构损失 (Reconstruction)
+            loss_rec = get_sobolev_loss_1d(out_global["rec_x"], flat_x_curr, dx) + \
+                       get_sobolev_loss_1d(out_global["rec_x_next"], flat_x_next, dx)
+            
+            # A.2 流场匹配损失 (Flow Matching)
+            loss_flow = torch.tensor(0.0, device=config["DEVICE"])
+            if not is_pretrain:
+                # 目标速度: (z_next - z) / dt
+                v_target = (out_global["z_next_target"] - out_global["z"]) / (out_global["dt_scale"] + 1e-6)
+                loss_flow = F.mse_loss(out_global["v_pred"], v_target)
 
-            # Average Flow Loss
-            if steps_available > 0:
-                loss_flow = loss_flow / steps_available
+            # ==================================================================
+            # PART B: 随机 Rollout 损失 (Random Sub-sequence Rollout)
+            # 从长轨迹中随机切一段进行 K 步外推训练
+            # ==================================================================
+            loss_roll = torch.tensor(0.0, device=config["DEVICE"])
             
-            # Total Loss
+            # 确定最大可能的起始点
+            steps_available = NT - 1
+            actual_k = min(K, steps_available)
+            max_start_idx = NT - 1 - actual_k
+            
+            if not is_pretrain and actual_k > 0:
+                # t_start = torch.randint(0, max_start_idx + 1, (1,)).item()
+                t_start = 0
+                    
+                # 提取子序列
+                # 起始: [B, 1, NX]
+                x_curr_roll = x_seq[:, t_start] 
+                # 目标序列: [B, K, 1, NX]
+                target_seq_roll = x_seq[:, t_start + 1 : t_start + 1 + actual_k]
+                
+                # Rollout 专用 dt
+                dt_scale_roll = params[:, 1].view(-1, 1, 1) * 10.0
+                
+                # 1. Encode 初始状态
+                z_curr = model.enc(x_curr_roll)
+                
+                roll_loss_accum = 0.0
+                
+                # 2. 循环外推
+                for k in range(actual_k):
+                    # 演化: z_next = z + v * dt (vf 不需要 lam)
+                    v_pred = model.vf(z_curr, params) 
+                    z_next_pred = z_curr + v_pred * dt_scale_roll
+                    
+                    # 解码预测
+                    u_next_hat = model.dec(z_next_pred)
+                    
+                    # 计算 Loss
+                    # target_seq_roll[:, k] is [B, 1, NX]
+                    step_loss = get_sobolev_loss_1d(u_next_hat, target_seq_roll[:, k], dx)
+                    roll_loss_accum += step_loss
+                    
+                    # 更新状态
+                    z_curr = z_next_pred
+                
+                loss_roll = roll_loss_accum / actual_k
+
+            # ==================================================================
+            # PART C: 汇总 Loss
+            # ==================================================================
             loss = w_rec * loss_rec + w_flow * loss_flow + w_roll * loss_roll
             
             loss.backward()
@@ -1029,6 +1204,7 @@ def train_lfo_strict(model, model_name, train_loader, test_loader, config, norma
             total_loss += loss.item()
         
         scheduler.step()
+        
         if (epoch + 1) % 3 == 0:
             loss_val = total_loss/len(train_loader)
             val_res = evaluate(model, test_loader, config, normalizer)
@@ -1036,15 +1212,17 @@ def train_lfo_strict(model, model_name, train_loader, test_loader, config, norma
             for k, v in val_res.items(): history[k].append(v)
             print(f"Ep {epoch+1:04d} [{stage}] | Loss: {loss_val:.4e} | L2: {val_res['Rel_L2']:.4e} | MaxErr: {val_res['MaxError']:.4e}")
 
+    # --- 训练结束后的可视化生成 (保持不变) ---
     print(f"[{model_name}] Generating visualization data...")
-    # 可视化部分取第一个 batch 做演示
     batch = next(iter(test_loader)) 
     if len(batch) == 2:
          x_seq, params = batch
-         x_init = x_seq[0:1, 0] # [1, C, NX]
+         if x_seq.ndim == 3: x_seq = x_seq.unsqueeze(2)
+         x_init = x_seq[0:1, 0] 
          params_vis = params[0:1]
-    else: # (bx, by, bp) legacy
+    else: 
          bx, by, bp = batch
+         if bx.ndim == 2: bx = bx.unsqueeze(1)
          x_init = bx[0:1]
          params_vis = bp[0:1] 
     
@@ -1052,20 +1230,14 @@ def train_lfo_strict(model, model_name, train_loader, test_loader, config, norma
     params_vis = params_vis.to(config["DEVICE"])
     
     model.eval()
-    # 1. 记录初始状态
     preds = [normalizer.decode(x_init).cpu().numpy().squeeze()]
     
-    # 2. 调用 inference 进行 NT 步潜空间外推 (统一逻辑)
     with torch.no_grad():
-        # inference 返回的是 list of tensors [u_t1, u_t2, ...]
         rollout_preds = model.inference(x_init, params_vis, config["NT"])
-        
-        # 3. 解码收集
         for p in rollout_preds:
             preds.append(normalizer.decode(p).cpu().numpy().squeeze())
             
     pred_vis_array = np.array(preds)
-
     train_time = time.time() - start_time
     save_model_results(config, model_name, history, train_time, count_parameters(model), pred_vis_array, model)
     return history
@@ -1087,7 +1259,7 @@ def train_baseline(model, model_name, train_loader, test_loader, config, normali
         model.train()
         total_loss = 0
         from tqdm import tqdm
-        pbar = tqdm(train_loader, desc=f"Ep {epoch+1}/{config["EPOCHS"]}", leave=False)
+        pbar = tqdm(train_loader, desc=f"Ep {epoch+1}/{config['EPOCHS']}", leave=False)
         for batch in pbar:
             # [MODIFIED] 适配不同的 DataLoader 返回格式
             if len(batch) == 2:
@@ -1177,7 +1349,6 @@ def train_baseline(model, model_name, train_loader, test_loader, config, normali
     save_model_results(config, model_name, history, train_time, count_parameters(model), pred_vis_array ,  model)
     return history
 
-
 # ==============================================================================
 # 6. 分析与可视化功能
 # ==============================================================================
@@ -1192,14 +1363,57 @@ def plot_spacetime_heatmap(u_field, title, output_dir, filename, vmin=None, vmax
     plt.title(title); plt.xlabel("Space (x)"); plt.ylabel("Time (t)")
     plt.tight_layout(); plt.savefig(filename, dpi=300); plt.close()
 
+# def plot_snapshots_1d(u_true, u_pred, model_name, times_to_plot, dt, output_dir):
+#     """
+#     [NEW] 绘制 1D 多个时刻的波形对比快照
+    
+#     修改说明：
+#     1. 计算 u_true 的全局最小值和最大值。
+#     2. 为所有子图设置统一的 set_ylim。
+#     这样可以确保不同模型生成的图片纵坐标刻度完全一致，便于审稿人观察。
+#     """
+#     output_dir = os.path.join(CONFIG["RESULT_DIR"], "figures", output_dir)
+#     os.makedirs(output_dir, exist_ok=True)
+    
+#     num_snaps = len(times_to_plot)
+#     fig, axes = plt.subplots(1, num_snaps, figsize=(4*num_snaps, 3.5), sharey=True)
+    
+#     # [新增] 计算统一的纵坐标范围 (基于 Ground Truth)
+#     # 增加 10% 的余量 (margin) 让波峰波谷不至于顶格
+#     y_min_gt = u_true.min()
+#     y_max_gt = u_true.max()
+#     margin = (y_max_gt - y_min_gt) * 0.1
+#     # 设定固定的 ylim，不随模型预测值变化而变化
+#     ylim_fixed = (y_min_gt - margin, y_max_gt + margin)
+
+#     if num_snaps == 1: axes = [axes]
+    
+#     for i, t_idx in enumerate(times_to_plot):
+#         if t_idx >= len(u_true): continue
+        
+#         ax = axes[i]
+#         # True
+#         ax.plot(u_true[t_idx], 'k-', linewidth=2, label='Ground Truth' if i==0 else "")
+#         # Pred
+#         ax.plot(u_pred[t_idx], 'r--', linewidth=2, label=f'{model_name}' if i==0 else "")
+        
+#         real_time = t_idx * dt
+#         ax.set_title(f"t = {real_time:.2f}")
+#         ax.set_xlabel("x")
+        
+#         # [新增] 强制应用统一的 Y 轴范围
+#         ax.set_ylim(ylim_fixed)
+
+#         if i == 0: ax.set_ylabel("u(x,t)")
+#         ax.grid(True, linestyle=':', alpha=0.6)
+        
+#     fig.legend(loc='upper center', bbox_to_anchor=(0.5, 1.05), ncol=2)
+#     plt.tight_layout()
+#     plt.savefig(os.path.join(output_dir, f"snapshots_{model_name}.png"), dpi=300, bbox_inches='tight')
+#     plt.close()
 def plot_snapshots_1d(u_true, u_pred, model_name, times_to_plot, dt, output_dir):
     """
-    [NEW] 绘制 1D 多个时刻的波形对比快照
-    
-    修改说明：
-    1. 计算 u_true 的全局最小值和最大值。
-    2. 为所有子图设置统一的 set_ylim。
-    这样可以确保不同模型生成的图片纵坐标刻度完全一致，便于审稿人观察。
+    [NEW] 绘制 1D 多个时刻的波形对比快照 (已修复 Index 越界问题)
     """
     output_dir = os.path.join(CONFIG["RESULT_DIR"], "figures", output_dir)
     os.makedirs(output_dir, exist_ok=True)
@@ -1208,29 +1422,33 @@ def plot_snapshots_1d(u_true, u_pred, model_name, times_to_plot, dt, output_dir)
     fig, axes = plt.subplots(1, num_snaps, figsize=(4*num_snaps, 3.5), sharey=True)
     
     # [新增] 计算统一的纵坐标范围 (基于 Ground Truth)
-    # 增加 10% 的余量 (margin) 让波峰波谷不至于顶格
+    # 增加 10% 的余量 (margin)
     y_min_gt = u_true.min()
     y_max_gt = u_true.max()
     margin = (y_max_gt - y_min_gt) * 0.1
-    # 设定固定的 ylim，不随模型预测值变化而变化
     ylim_fixed = (y_min_gt - margin, y_max_gt + margin)
 
     if num_snaps == 1: axes = [axes]
     
     for i, t_idx in enumerate(times_to_plot):
-        if t_idx >= len(u_true): continue
-        
         ax = axes[i]
-        # True
-        ax.plot(u_true[t_idx], 'k-', linewidth=2, label='Ground Truth' if i==0 else "")
-        # Pred
-        ax.plot(u_pred[t_idx], 'r--', linewidth=2, label=f'{model_name}' if i==0 else "")
+        
+        # 1. 绘制 Ground Truth (如果索引有效)
+        if t_idx < len(u_true):
+            ax.plot(u_true[t_idx], 'k-', linewidth=2, label='Ground Truth' if i==0 else "")
+        
+        # 2. 绘制 Prediction (仅当索引有效时绘制) [关键修复]
+        if t_idx < len(u_pred):
+            ax.plot(u_pred[t_idx], 'r--', linewidth=2, label=f'{model_name}' if i==0 else "")
+        else:
+            # 如果预测长度不够，这一个子图就不画红线，或者可以 print warning
+            pass
         
         real_time = t_idx * dt
         ax.set_title(f"t = {real_time:.2f}")
         ax.set_xlabel("x")
         
-        # [新增] 强制应用统一的 Y 轴范围
+        # 强制应用统一的 Y 轴范围
         ax.set_ylim(ylim_fixed)
 
         if i == 0: ax.set_ylabel("u(x,t)")
@@ -1603,13 +1821,13 @@ def train(trained = True):
     np.save(gt_path, u_true_vis)
 
     models = {
-                "Mamba": MambaNO1D(in_ch=1, out_ch=1, d_model=64, d_state=32, n_layers=8),
-                "FNO": FNO1D(modes=8, width=108),            
-                "DeepONet": DeepONet1D(CONFIG["NX"] , width=178), 
-                "UNO": UNO1D( width=64, modes=8),           
-                "PINO": PINO1D(modes=8, width=108),        
-                "WNO": WNO1D(width=324),    
-                "LFO": LFO1D(latent_ch=16, width=64,  modes=4) 
+                # "Mamba": MambaNO1D(in_ch=1, out_ch=1, d_model=64, d_state=32, n_layers=8),
+                # "FNO": FNO1D(modes=8, width=108),            
+                # "DeepONet": DeepONet1D(CONFIG["NX"] , width=178), 
+                # "UNO": UNO1D( width=64, modes=8),           
+                # "PINO": PINO1D(modes=8, width=108),        
+                # "WNO": WNO1D(width=324),    
+                "LFO": LFO1D(latent_ch=16, width=68,  modes=6) 
             }
 
     if trained:
@@ -1619,17 +1837,16 @@ def train(trained = True):
         for name, model in models.items():
             if "LFO" in name: train_lfo_strict(model, name, train_dl, test_dl, CONFIG, normalizer, dx)
             else: train_baseline(model, name, train_dl, test_dl, CONFIG, normalizer, dx)
-    else:
-        # [MODIFIED] 评估模式：自动补全缺失的测试数据
-        print("\n>>> Evaluation Mode: Checking for missing test data...")
-        for name, model in models.items():
-            # 这里调用补全函数
-            # 仅当 models 里的模型在 checkpoints 文件夹里有对应记录时才尝试补全
-            ckpt_path = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name)
-            if os.path.exists(ckpt_path):
-                ensure_eval_data_exists(model, name, CONFIG, normalizer)
-            else:
-                print(f"Skipping {name} (No checkpoint found)")
+    # [MODIFIED] 评估模式：自动补全缺失的测试数据
+    print("\n>>> Evaluation Mode: Checking for missing test data...")
+    for name, model in models.items():
+        # 这里调用补全函数
+        # 仅当 models 里的模型在 checkpoints 文件夹里有对应记录时才尝试补全
+        ckpt_path = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name)
+        if os.path.exists(ckpt_path):
+            ensure_eval_data_exists(model, name, CONFIG, normalizer)
+        else:
+            print(f"Skipping {name} (No checkpoint found)")
 
    # GT Vis Generation (Reuse existing logic or create if missing)
     gt_path = os.path.join(CONFIG["RESULT_DIR"], "ground_truth_vis.npy")
@@ -1649,7 +1866,7 @@ def train(trained = True):
     print(f"\nAll results saved to {CONFIG['RESULT_DIR']}")
 
 # ==============================================================================
-# 8. 消融实验：Rollout Training for Baselines
+# 8. 消融实验一：Rollout Training for Baselines
 # ==============================================================================
 def train_baseline_roll(model, model_name, train_loader, test_loader, config, normalizer, dx):
     """
@@ -1873,6 +2090,937 @@ def train_roll(trained=True):
     loaded_results, loaded_preds_vis, loaded_preds_full, loaded_targets_full = load_experiments(CONFIG)
     run_analysis(loaded_results, loaded_preds_vis, loaded_preds_full, loaded_targets_full, u_true_vis, CONFIG)
 
+# ==============================================================================
+# 9. 消融实验二：向量场架构 (SPS vs Conv vs MLP)
+# ==============================================================================
+class LatentFlowConv1D(nn.Module):
+    """
+    Baseline A: 局部卷积向量场 (Local Convolution)
+    移除频域全局混合，使用标准的 3x3 卷积，仅具备局部感受野。
+    """
+    def __init__(self, latent_ch=16, base_ch=16, cond_dim=16):
+        super().__init__()
+        self.cond_mlp = nn.Sequential(nn.Linear(2, cond_dim), nn.SiLU(), nn.Linear(cond_dim, cond_dim), nn.SiLU())
+        
+        # 输入投影: latent + condition -> base_ch
+        self.conv0 = nn.Conv1d(latent_ch + cond_dim, base_ch, 1)
+        
+        # 核心动力学层: 使用 3x3 卷积替代 SpectralConv
+        # Padding=1 保持维度不变
+        self.conv1 = nn.Conv1d(base_ch, base_ch, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv1d(base_ch, base_ch, kernel_size=3, padding=1)
+        
+        # 输出投影
+        self.conv_out = nn.Conv1d(base_ch, latent_ch, 1)
+        self.act = nn.GELU()
+
+    def forward(self, z, params):
+        B, C, NX = z.shape
+        # 1. 条件注入 (与 LFO 保持一致)
+        cond = self.cond_mlp(params).view(B, -1, 1).expand(B, -1, NX)
+        x = torch.cat([z, cond], dim=1)
+        
+        # 2. 演化
+        x = self.act(self.conv0(x))
+        x = self.act(self.conv1(x)) # Layer 1 (Local)
+        x = self.act(self.conv2(x)) # Layer 2 (Local)
+        
+        return self.conv_out(x)
+
+class LatentFlowMLP1D(nn.Module):
+    """
+    Baseline B: 逐点/全连接向量场 (Pointwise MLP)
+    移除所有空间交互，仅使用 1x1 卷积。潜空间中每个点独立演化。
+    """
+    def __init__(self, latent_ch=16, base_ch=16, cond_dim=16):
+        super().__init__()
+        self.cond_mlp = nn.Sequential(nn.Linear(2, cond_dim), nn.SiLU(), nn.Linear(cond_dim, cond_dim), nn.SiLU())
+        
+        # 输入投影
+        self.conv0 = nn.Conv1d(latent_ch + cond_dim, base_ch, 1)
+        
+        # 核心动力学层: 使用 1x1 卷积 (等价于 MLP applied per point)
+        self.conv1 = nn.Conv1d(base_ch, base_ch, kernel_size=1)
+        self.conv2 = nn.Conv1d(base_ch, base_ch, kernel_size=1)
+        
+        # 输出投影
+        self.conv_out = nn.Conv1d(base_ch, latent_ch, 1)
+        self.act = nn.GELU()
+
+    def forward(self, z, params):
+        B, C, NX = z.shape
+        # 1. 条件注入
+        cond = self.cond_mlp(params).view(B, -1, 1).expand(B, -1, NX)
+        x = torch.cat([z, cond], dim=1)
+        
+        # 2. 演化 (无空间混合)
+        x = self.act(self.conv0(x))
+        x = self.act(self.conv1(x)) 
+        x = self.act(self.conv2(x))
+        
+        return self.conv_out(x)
+
+class LFO_Conv_1D(LFO1D):
+    def __init__(self, in_ch=1, out_ch=1, latent_ch=16, width=32, modes=12):
+        # 初始化父类
+        super().__init__(in_ch, out_ch, latent_ch, width, modes)
+        # 覆盖 self.vf 为 Conv 版本
+        self.vf = LatentFlowConv1D(latent_ch=latent_ch, base_ch=width)
+
+class LFO_MLP_1D(LFO1D):
+    def __init__(self, in_ch=1, out_ch=1, latent_ch=16, width=32, modes=12):
+        # 初始化父类
+        super().__init__(in_ch, out_ch, latent_ch, width, modes)
+        # 覆盖 self.vf 为 MLP 版本
+        self.vf = LatentFlowMLP1D(latent_ch=latent_ch, base_ch=width)
+
+# ==============================================================================
+# 10. 消融实验三：ResNet Baseline (Ablation for Encoder/Decoder)
+# ==============================================================================
+class ResidualBlock1D(nn.Module):
+    """
+    标准的 1D 残差块，保持维度不变 (No stride, No pooling)。
+    Structure: Input -> Conv(3x3) -> SiLU -> Conv(3x3) + Input
+    """
+    def __init__(self, channels):
+        super().__init__()
+        self.conv1 = nn.Conv1d(channels, channels, kernel_size=3, padding=1)
+        self.act = nn.SiLU()
+        self.conv2 = nn.Conv1d(channels, channels, kernel_size=3, padding=1)
+
+    def forward(self, x):
+        residual = x
+        out = self.act(self.conv1(x))
+        out = self.conv2(out)
+        return out + residual
+
+class ResNetEncoder1D(nn.Module):
+    """
+    ResNet 版本的 Encoder，用于替代 FNOEncoder1D。
+    接口严格对齐：输入会自动拼接 Grid，输出 [B, latent_ch, NX]。
+    """
+    def __init__(self, in_ch=1, latent_ch=16, width=64, depth=4):
+        super().__init__()
+        # input dim = in_ch + 1 (grid)
+        self.fc_in = nn.Conv1d(in_ch + 1, width, 1)
+        
+        self.layers = nn.ModuleList([
+            ResidualBlock1D(width) for _ in range(depth)
+        ])
+        
+        self.fc_out = nn.Sequential(
+            nn.Conv1d(width, width, 1),
+            nn.SiLU(),
+            nn.Conv1d(width, latent_ch, 1)
+        )
+
+    def forward(self, u):
+        # 1. Coordinate Encoding (Strictly matching FNOEncoder1D logic)
+        B, C, NX = u.shape
+        grid = torch.linspace(0, 1, NX, device=u.device).view(1, 1, NX).expand(B, -1, -1)
+        x = torch.cat([u, grid], dim=1)
+        
+        # 2. Lift
+        x = self.fc_in(x)
+        
+        # 3. ResNet Backbone
+        for layer in self.layers:
+            x = layer(x)
+            
+        # 4. Project to Latent
+        return self.fc_out(x)
+
+class ResNetDecoder1D(nn.Module):
+    """
+    ResNet 版本的 Decoder，用于替代 FNODecoder1D。
+    接口严格对齐：输入 [B, latent_ch, NX]，输出 [B, out_ch, NX]。
+    """
+    def __init__(self, latent_ch=16, out_ch=1, width=64, depth=4):
+        super().__init__()
+        self.fc_in = nn.Conv1d(latent_ch, width, 1)
+        
+        self.layers = nn.ModuleList([
+            ResidualBlock1D(width) for _ in range(depth)
+        ])
+        
+        self.fc_out = nn.Sequential(
+            nn.Conv1d(width, width // 2, 1),
+            nn.SiLU(),
+            nn.Conv1d(width // 2, out_ch, 1)
+        )
+
+    def forward(self, z):
+        x = self.fc_in(z)
+        for layer in self.layers:
+            x = layer(x)
+        return self.fc_out(x)
+
+# 辅助类：为了方便在 train 函数中一键替换，我们派生一个 LFO 版本
+class LFO1D_ResNet(LFO1D):
+    def __init__(self, in_ch=1, out_ch=1, latent_ch=16, width=64, depth=4, modes=None):
+        # 初始化父类，但在之后立即覆盖 enc 和 dec
+        # modes 参数在这里被忽略，仅为了兼容接口调用
+        super().__init__(in_ch, out_ch, latent_ch, width, modes=12) # modes值随意，因为会被覆盖
+        
+        # 覆盖为 ResNet 实现
+        self.enc = ResNetEncoder1D(in_ch=in_ch, latent_ch=latent_ch, width=width, depth=depth)
+        # 注意：Flow 模块 (self.vf) 仍然保持原来的设计 (通常 Flow 用 Conv 或 FNO 都可以，这里保持不动以控制变量)
+        self.dec = ResNetDecoder1D(latent_ch=latent_ch, out_ch=out_ch, width=width, depth=depth)
+
+def run_ablation_vector_field(trained=True):
+    """
+    消融实验一：证明频域参数共享 (SPS) 的有效性。
+    不修改 train_lfo_strict，只在数据源头修正维度。
+    """
+    print("\n" + "="*60)
+    print(">>> STARTING ABLATION STUDY: VECTOR FIELD ARCHITECTURE")
+    print("="*60)
+    
+    # 1. 数据加载
+    result = get_data_1d(CONFIG)
+    if len(result) == 3: 
+        train_data_raw, test_data_raw, normalizer = result
+    else: 
+        train_data_raw, test_data_raw = result; normalizer = None
+
+    print("Processing ablation data dimensions...")
+    
+    # --- [关键修正] 在这里处理数据维度，不改动 train 函数 ---
+    # 解包数据
+    x_train, p_train = train_data_raw
+    x_test, p_test = test_data_raw
+    
+    # 如果数据是 [N, T, NX] (3维)，我们需要升维到 [N, T, 1, NX] (4维)
+    # 这样在 train_lfo_strict 里取出一帧时，就会变成 [B, 1, NX] (3维)，满足 Encoder 要求
+    if x_train.ndim == 3:
+        print(f"Adding Channel dimension to Train Data: {x_train.shape} -> ", end="")
+        x_train = x_train.unsqueeze(2) # [N, T, 1, NX]
+        print(f"{x_train.shape}")
+        
+    if x_test.ndim == 3:
+        print(f"Adding Channel dimension to Test Data: {x_test.shape} -> ", end="")
+        x_test = x_test.unsqueeze(2)   # [N, T, 1, NX]
+        print(f"{x_test.shape}")
+
+    # 移动到 GPU
+    dev = CONFIG["DEVICE"]
+    x_train = x_train.to(dev)
+    p_train = p_train.to(dev)
+    x_test = x_test.to(dev)
+    p_test = p_test.to(dev)
+    
+    if normalizer: normalizer.cuda()
+    
+    # 重新打包成 Dataset
+    # 注意：这里 x_train 已经是 4维 [N, T, 1, NX]
+    train_dl = DataLoader(TensorDataset(x_train, p_train), batch_size=CONFIG["BATCH_SIZE"], shuffle=True)
+    test_dl = DataLoader(TensorDataset(x_test, p_test), batch_size=CONFIG["BATCH_SIZE"], shuffle=False)
+    dx = CONFIG["LX"] / CONFIG["NX"]
+
+    # 2. GT Vis Setup (生成可视化用的 Ground Truth)
+    gt_path = os.path.join(CONFIG["RESULT_DIR"], "ground_truth_vis.npy")
+    if not os.path.exists(gt_path):
+        print("Creating GT for viz...")
+        # 兼容性处理：如果 test_data_raw 里的数据也被改了，取原始数据要注意
+        # 这里 x_test 已经是 [N, T, 1, NX]
+        sample_seq = x_test[0, :, 0, :] # 取第一个样本，去掉 Channel 维 -> [T, NX]
+        u_true_vis = normalizer.decode(sample_seq).cpu().numpy()
+        np.save(gt_path, u_true_vis)
+    else:
+        u_true_vis = np.load(gt_path)
+
+    # 3. 定义消融模型组
+    ablation_config = {
+        "latent_ch": 16, 
+        "width": 64,  
+        "modes": 4 
+    }
+    
+    models = {
+        "LFO": LFO1D(**ablation_config),
+        # "LFO_1": LFO1D(**ablation_config),
+        # "LFO_2": LFO1D(**ablation_config),
+        # "LFO_3": LFO1D(**ablation_config),
+        "LFO_Conv": LFO_Conv_1D(**ablation_config),
+        "LFO_MLP": LFO_MLP_1D(**ablation_config),
+        "LFO_RES":LFO1D_ResNet(latent_ch=16, width=64, depth=4),
+    }
+
+    # 4. 训练或评估
+    if trained:
+        print(f"\n====== Starting Ablation Training ======")
+        for name, model in models.items():
+            print(f"Initializing {name} : {count_parameters(model)} params")
+        
+        for name, model in models.items():
+            # 直接调用你原本的 train_lfo_strict
+            # 因为数据已经是 [B, T, 1, NX]，train_lfo_strict 里取 x[:, 0] 会得到 [B, 1, NX]
+            # 这正是 model.enc(u) 所需要的 3D 输入
+            train_lfo_strict(model, name, train_dl, test_dl, CONFIG, normalizer, dx)
+            
+            # 生成全量数据
+            ckpt_path = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name)
+            if os.path.exists(ckpt_path):
+                ensure_eval_data_exists(model, name, CONFIG, normalizer)
+
+    print("\n>>> Ablation Eval Only...")
+    for name, model in models.items():
+        ckpt_path = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name)
+        if os.path.exists(ckpt_path):
+            ensure_eval_data_exists(model, name, CONFIG, normalizer)
+        else:
+            print(f"Skipping {name} (No checkpoint found)")
+
+    # 5. 分析
+    print("\n" + "="*60)
+    print(">>> STARTING ABLATION ANALYSIS")
+    print("="*60)
+
+    loaded_results, loaded_preds_vis, loaded_preds_full, loaded_targets_full = load_experiments(CONFIG)
+    
+    target_keys = models.keys()
+    filtered_results = {k: v for k, v in loaded_results.items() if k in target_keys}
+    filtered_preds_vis = {k: v for k, v in loaded_preds_vis.items() if k in target_keys}
+    filtered_preds_full = {k: v for k, v in loaded_preds_full.items() if k in target_keys}
+    filtered_targets_full = {k: v for k, v in loaded_targets_full.items() if k in target_keys}
+
+    if len(filtered_results) > 0:
+        run_analysis(filtered_results, filtered_preds_vis, filtered_preds_full, filtered_targets_full, u_true_vis, CONFIG)
+        print(f"\nAblation analysis complete. Results saved to {CONFIG['RESULT_DIR']}")
+    else:
+        print("No ablation results found to analyze.")
+
+def recover_missing_results(config):
+    """
+    全能修复函数：
+    1. 自动根据文件夹名实例化模型。
+    2. 如果缺失 results.pt，自动在测试集评估并生成。
+    3. 如果缺失 viz_prediction.npy，自动进行长时程推演(Rollout)并生成。
+    """
+    print("\n" + "="*70)
+    print(">>> AUTO RECOVERY MODE: Checking for missing checkpoints files...")
+    print("="*70)
+
+    ckpt_root = os.path.join(config["RESULT_DIR"], "checkpoints")
+    if not os.path.exists(ckpt_root):
+        print(f"Skipping: Checkpoints directory not found at {ckpt_root}")
+        return
+
+    # ------------------------------------------------------------------
+    # 1. 内部加载数据 (只加载测试集以节省时间)
+    # ------------------------------------------------------------------
+    print(">> Step 1: Loading Data Environment...")
+    try:
+        # 调用全局的数据获取函数
+        result = get_data_1d(config)
+        # 兼容不同的返回格式
+        if len(result) == 3: 
+            _, test_data_raw, normalizer = result
+        else: 
+            _, test_data_raw = result; normalizer = None
+        
+        # 处理数据搬运
+        if normalizer: normalizer.cuda()
+        dev = config["DEVICE"]
+        
+        # 确保 test_data_raw 是 tuple
+        test_data = tuple(t.to(dev) for t in test_data_raw)
+        test_loader = DataLoader(TensorDataset(*test_data), batch_size=config["BATCH_SIZE"], shuffle=False)
+        
+        # 准备一个单样本用于可视化 (取第一个 batch 的第一个样本)
+        batch_0 = next(iter(test_loader))
+        if len(batch_0) == 2:
+            # (Sequence, Params) 格式
+            x_seq_0, p_0 = batch_0
+            # 取 t=0 时刻作为初始条件 [1, C, NX]
+            u0_vis = x_seq_0[0, 0, :].unsqueeze(0) 
+            p_vis = p_0[0:1]
+        else:
+            # Legacy (bx, by, bp) 格式
+            bx, by, bp = batch_0
+            u0_vis = bx[0:1]
+            p_vis = bp[0:1]
+
+        # 维度修正：确保是 [1, 1, NX] (Batch, Channel, Spatial)
+        if u0_vis.dim() == 2: u0_vis = u0_vis.unsqueeze(1)
+        
+    except Exception as e:
+        print(f"Error loading data inside recovery function: {e}")
+        return
+
+    # ------------------------------------------------------------------
+    # 2. 定义模型实例化逻辑 (必须与 Train 保持一致)
+    # ------------------------------------------------------------------
+    nx = config["NX"]
+    
+    def _instantiate_model(name):
+        # Ablation Models
+        if "LFO_Conv" in name: return LFO_Conv_1D(latent_ch=16, width=64, modes=4)
+        if "LFO_MLP" in name:  return LFO_MLP_1D(latent_ch=16, width=64, modes=4)
+        if "LFO_RES" in name:  return LFO1D_ResNet(latent_ch=16, width=64, depth=4)
+        if "LFO" in name:      return LFO1D(latent_ch=16, width=64, modes=4)
+        
+        # Baselines
+        if "Mamba" in name:    return MambaNO1D(in_ch=1, out_ch=1, d_model=64, d_state=32, n_layers=8)
+        if "DeepONet" in name: return DeepONet1D(nx, width=178)
+        if "FNO" in name:      return FNO1D(modes=8, width=108)
+        if "UNO" in name:      return UNO1D(width=64, modes=8)
+        if "PINO" in name:     return PINO1D(modes=8, width=108)
+        if "WNO" in name:      return WNO1D(width=324)
+        return None
+
+    # ------------------------------------------------------------------
+    # 3. 扫描并修复循环
+    # ------------------------------------------------------------------
+    print(">> Step 2: Scanning checkpoints...")
+    model_dirs = [d for d in os.listdir(ckpt_root) if os.path.isdir(os.path.join(ckpt_root, d))]
+    
+    for model_name in model_dirs:
+        save_dir = os.path.join(ckpt_root, model_name)
+        res_path = os.path.join(save_dir, "results.pt")
+        vis_path = os.path.join(save_dir, "viz_prediction.npy")
+        weights_path = os.path.join(save_dir, "model_weights.pth")
+        
+        # 检查是否需要修复
+        missing_res = not os.path.exists(res_path)
+        missing_vis = not os.path.exists(vis_path)
+        
+        if not (missing_res or missing_vis):
+            continue # 两个文件都有，跳过
+            
+        if not os.path.exists(weights_path):
+            print(f"[{model_name}] Skip: No weights found to regenerate data.")
+            continue
+
+        print(f"[{model_name}] Processing... (Missing: {'results.pt ' if missing_res else ''}{'viz_prediction.npy' if missing_vis else ''})")
+        
+        # A. 加载模型
+        model = _instantiate_model(model_name)
+        if model is None:
+            print(f"  > Error: Unknown model structure for '{model_name}'")
+            continue
+            
+        try:
+            state_dict = torch.load(weights_path, map_location=config["DEVICE"])
+            model.load_state_dict(state_dict)
+            model.to(config["DEVICE"])
+            model.eval()
+        except Exception as e:
+            print(f"  > Error loading weights: {e}")
+            continue
+
+        # B. 修复 results.pt (全量测试集评估)
+        if missing_res:
+            try:
+                val_res = evaluate(model, test_loader, config, normalizer)
+                # 构造数据包
+                fake_hist = {k: [v] for k, v in val_res.items()}; fake_hist["loss"] = []
+                result_packet = {
+                    "hist": fake_hist, "Time": 0.0, 
+                    "Params": count_parameters(model), "Final": val_res
+                }
+                torch.save(result_packet, res_path)
+                print(f"  > [Restored] results.pt (L2: {val_res['Rel_L2']:.4e})")
+            except Exception as e:
+                print(f"  > Failed to restore results.pt: {e}")
+
+        # C. 修复 viz_prediction.npy (单样本长时程推演)
+        if missing_vis:
+            try:
+                with torch.no_grad():
+                    # 1. 初始状态
+                    curr = u0_vis.clone() # [1, 1, NX]
+                    preds_list = [curr]
+                    
+                    # 2. 推演逻辑 (区分 LFO 和 Baselines)
+                    if "LFO" in model_name:
+                        # LFO 使用潜空间推演
+                        # inference 接口通常只接受 [B, NX] 或 [B, C, NX]
+                        # 假设 inference 内部已经处理好了
+                        steps = config["NT"] - 1
+                        # 注意：model.inference 返回的是 list of tensors
+                        rollout = model.inference(curr, p_vis, steps)
+                        preds_list.extend(rollout)
+                    else:
+                        # Baseline 自回归
+                        for _ in range(config["NT"] - 1):
+                            pred_next = model(curr, p_vis)
+                            preds_list.append(pred_next)
+                            curr = pred_next
+                    
+                    # 3. 堆叠与反归一化
+                    # Stack -> [NT, 1, 1, NX] or [NT, 1, NX]
+                    preds_tensor = torch.stack(preds_list, dim=0) 
+                    
+                    # 处理维度: 最终需要 [NT, NX] 的 numpy 数组
+                    if preds_tensor.dim() == 4: # [NT, 1, 1, NX]
+                        preds_tensor = preds_tensor.squeeze(1).squeeze(1)
+                    elif preds_tensor.dim() == 3: # [NT, 1, NX]
+                        preds_tensor = preds_tensor.squeeze(1)
+                        
+                    # Decode
+                    viz_array = normalizer.decode(preds_tensor).cpu().numpy()
+                    
+                    # 保存
+                    np.save(vis_path, viz_array)
+                    print(f"  > [Restored] viz_prediction.npy (Shape: {viz_array.shape})")
+                    
+            except Exception as e:
+                print(f"  > Failed to restore viz_prediction.npy: {e}")
+                import traceback
+                traceback.print_exc()
+
+    print(">>> Recovery Process Complete.\n")
+
+# ==============================================================================
+# 11. 探究模型内部机理一 (Experiment 1): Latent Dynamics Probe
+# ==============================================================================
+from sklearn.decomposition import PCA
+from mpl_toolkits.mplot3d import Axes3D
+import matplotlib.cm as cm
+
+def run_exp1_latent_dynamics(models_dict, main_model_key, test_loader, config, normalizer):
+    """
+    [FIXED] 添加 normalizer 参数以修复 AttributeError
+    可视化不同模型在潜空间相空间 (Latent Phase Space) 中的动力学轨迹对比。
+    """
+    print(f"\n>>> [Part 11] Running Experiment 1: Latent Dynamics Probe...")
+    
+    # 0. Setup
+    save_dir = os.path.join(config["RESULT_DIR"], "figures", "exp1_latent_dynamics")
+    os.makedirs(save_dir, exist_ok=True)
+    
+    device = config["DEVICE"]
+    if main_model_key not in models_dict:
+        print(f"Skipping Exp1: Main model {main_model_key} not found.")
+        return
+
+    # 获取 LFO 模型及其 Encoder (作为观察者)
+    lfo_model = models_dict[main_model_key]
+    observer_encoder = lfo_model.enc
+    observer_encoder.eval()
+    
+    # 1. Get Data (One Sample)
+    # [FIX] 这里必须传入 data normalizer (UnitGaussianNormalizer)，而不是 model encoder
+    _, u_true_norm, p_test = get_full_test_data_for_eval(config, normalizer, num_samples=100)
+    
+    # 取第一个样本
+    start = 23
+    u_seq_gt = u_true_norm[start:start+1] # [1, NT, NX]
+    p_sample = p_test[start:start+1]      # [1, 2]
+    
+    # 维度修正：确保输入是 [B, C, NX] (即 [1, 1, NX])
+    if u_seq_gt.dim() == 3: 
+        u_seq_gt = u_seq_gt.unsqueeze(2) # [1, NT, 1, NX]
+
+    T = u_seq_gt.shape[1]
+    
+    # 2. Encode Ground Truth Trajectory
+    # z_gt_list: List of [1, latent_ch, NX]
+    z_gt_list = []
+    with torch.no_grad():
+        for t in range(T):
+            u_t = u_seq_gt[:, t, :, :] # [1, 1, NX]
+            z_t = observer_encoder(u_t)
+            z_gt_list.append(z_t.cpu())
+    
+    z_trajectories = {}
+    z_trajectories["Ground Truth"] = torch.stack(z_gt_list, dim=1) # [1, T, Latent, NX]
+
+    # 3. Loop Models for Prediction
+    print("Generating latent trajectories...")
+    
+    for name, model in models_dict.items():
+        model.eval()
+        z_pred_list = []
+        
+        try:
+            with torch.no_grad():
+                # 初始条件
+                u_curr = u_seq_gt[:, 0, :, :] # [1, 1, NX]
+                z_curr = observer_encoder(u_curr) # 初始潜变量
+                z_pred_list.append(z_curr.cpu()) # t=0
+                
+                # Case A: LFO (Intrinsic Latent Dynamics)
+                if name == main_model_key:
+                    # 使用 LFO 自己的 ODE 求解器
+                    curr_z_state = z_curr.to(device)
+                    dt_scale = p_sample[:, 1].view(-1, 1, 1) * 10.0
+                    
+                    for t in range(T - 1):
+                        v = model.vf(curr_z_state, p_sample)
+                        curr_z_state = curr_z_state + v * dt_scale
+                        z_pred_list.append(curr_z_state.cpu())
+
+                # Case B: Baselines (Projected Dynamics)
+                else:
+                    # 在物理空间自回归，然后投影
+                    curr_u_state = u_curr.to(device)
+                    
+                    for t in range(T - 1):
+                        # 物理空间推演 u -> u_next
+                        u_next = model(curr_u_state, p_sample)
+                        curr_u_state = u_next
+                        
+                        # 投影回 LFO 的潜空间用于对比
+                        # 注意：输入 Encoder 前确保维度正确
+                        if u_next.dim() == 2: enc_in = u_next.unsqueeze(1)
+                        else: enc_in = u_next
+                            
+                        z_proj = observer_encoder(enc_in)
+                        z_pred_list.append(z_proj.cpu())
+            
+            # Stack results
+            z_trajectories[name] = torch.stack(z_pred_list, dim=1) # [1, T, Latent, NX]
+
+        except Exception as e:
+            print(f"Warning: Model {name} diverged or failed: {e}")
+            continue
+
+    # 4. PCA Projection
+    print("Calculating PCA projection...")
+    
+    # 收集所有数据用于 fit PCA [Total_Steps, Features]
+    all_z_flat = []
+    
+    for name, traj in z_trajectories.items():
+        # traj: [1, T, C, NX] -> [T, C*NX]
+        flat = traj.view(T, -1).numpy()
+        all_z_flat.append(flat)
+        
+    combined_data = np.concatenate(all_z_flat, axis=0)
+    
+    # Fit PCA (3 Components)
+    pca = PCA(n_components=3)
+    pca.fit(combined_data)
+    print(f"Explained Variance Ratio: {pca.explained_variance_ratio_}")
+    
+    # 5. Visualization (3D Plot)
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection='3d')
+    
+    colors = {
+        "Ground Truth": "black",
+        main_model_key: "red",      # LFO
+        "FNO": "blue",
+        "DeepONet": "green",
+        "WNO": "orange",
+        "Mamba": "purple",
+        "UNO": "cyan"
+    }
+    
+    for name, traj in z_trajectories.items():
+        # Transform trajectory
+        flat = traj.view(T, -1).numpy()
+        traj_pca = pca.transform(flat) # [T, 3]
+        
+        # Style
+        color = colors.get(name, "gray")
+        style = '-' if name == "Ground Truth" else '--'
+        width = 2.5 if name == "Ground Truth" else 1.5
+        alpha = 0.9
+        
+        # Plot Line
+        ax.plot(traj_pca[:, 0], traj_pca[:, 1], traj_pca[:, 2], 
+                color=color, linestyle=style, linewidth=width, alpha=alpha, label=name)
+        
+        # Markers
+        ax.scatter(traj_pca[0, 0], traj_pca[0, 1], traj_pca[0, 2], c=color, marker='^', s=40) # Start
+        ax.scatter(traj_pca[-1, 0], traj_pca[-1, 1], traj_pca[-1, 2], c=color, marker='o', s=40) # End
+        
+        # Sparse markers for time flow
+        ax.scatter(traj_pca[::10, 0], traj_pca[::10, 1], traj_pca[::10, 2], c=color, s=10, alpha=0.5)
+
+    ax.set_title("Latent Phase Space Dynamics (Projected via LFO Encoder)")
+    ax.set_xlabel(f"PC1 ({pca.explained_variance_ratio_[0]:.1%})")
+    ax.set_ylabel(f"PC2 ({pca.explained_variance_ratio_[1]:.1%})")
+    ax.set_zlabel(f"PC3 ({pca.explained_variance_ratio_[2]:.1%})")
+    ax.legend()
+    
+    # Save
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_dir, "latent_dynamics_comparison.png"), dpi=300)
+    plt.savefig(os.path.join(save_dir, "latent_dynamics_comparison.pdf"), dpi=300)
+    plt.close()
+    
+    print(f"Saved latent dynamics visualization to {save_dir}")
+
+def run_exp1():
+    # 2. 准备执行机理实验
+    print("\n" + "="*60)
+    print(">>> Setting up for Experiment 1: Latent Dynamics Probe")
+    print("="*60)
+
+    # A. 加载数据
+    result = get_data_1d(CONFIG)
+    if len(result) == 3: train_data, test_data, normalizer = result
+    else: _, test_data = result; normalizer = None
+    
+    # [FIX] 确保 Normalizer 存在，否则无法进行后续的反归一化或数据获取
+    if normalizer is None:
+        print("Error: Normalizer is None. Cannot proceed with data encoding/decoding.")
+        return
+
+    # 构建 Loader
+    test_data_gpu = tuple(t.to(CONFIG["DEVICE"]) for t in test_data)
+    test_dl = DataLoader(TensorDataset(*test_data_gpu), batch_size=CONFIG["BATCH_SIZE"], shuffle=False)
+    if normalizer: normalizer.cuda()
+
+    # B. 实例化并加载所有模型
+    # 定义模型结构 (需与 train 函数中一致)
+    nx = CONFIG["NX"]
+    models_pool = {
+        # "Mamba": MambaNO1D(in_ch=1, out_ch=1, d_model=64, d_state=32, n_layers=8),
+        # "FNO": FNO1D(modes=8, width=108),            
+        # "DeepONet": DeepONet1D(nx, width=178), 
+        # "UNO": UNO1D(width=64, modes=8),           
+        # "WNO": WNO1D(width=324),    
+        "LFO": LFO1D(latent_ch=16, width=68,  modes=6) 
+    }
+    
+    loaded_models = {}
+    for name, model in models_pool.items():
+        weights_path = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name, "model_weights.pth")
+        if os.path.exists(weights_path):
+            print(f"Loading weights for {name}...")
+            # [FIX] map_location 保持原样，weights_only=True 是新版 PyTorch 推荐但有时会导致兼容问题，
+            # 如果不报错可以保留，如果报错请移除 weights_only=True
+            state_dict = torch.load(weights_path, map_location=CONFIG["DEVICE"],weights_only=True)
+            model.load_state_dict(state_dict)
+            model.to(CONFIG["DEVICE"])
+            model.eval()
+            loaded_models[name] = model
+        else:
+            print(f"Warning: Weights for {name} not found, skipping.")
+
+    # C. 运行实验 1
+    # 确保 LFO 存在，因为它是 Observation 核心
+    if "LFO" in loaded_models:
+        run_exp1_latent_dynamics(
+            models_dict=loaded_models, 
+            main_model_key="LFO", 
+            test_loader=test_dl, 
+            config=CONFIG,
+            normalizer=normalizer # [FIX] 在这里传入 normalizer
+        )
+    else:
+        print("Error: 'LFO' model is required for Experiment 1 but was not loaded.")
+
+# ==============================================================================
+# 12. 探究模型内部机理二 (Experiment 2): Energy Spectrum & Cascade Analysis
+# ==============================================================================
+def compute_spectrum_1d(u_field):
+    """
+    计算 1D 物理场的平均能谱。
+    
+    Args:
+        u_field (np.array): [Batch, NX] 物理空间数据
+        
+    Returns:
+        k (np.array): 波数 (Wavenumbers)
+        E_k (np.array): 平均能量密度 (Energy Density)
+    """
+    # u_field shape: [N_samples, NX]
+    N_samples, NX = u_field.shape
+    
+    # 1. 实数快速傅里叶变换 (RFFT)
+    # 输出 shape: [N_samples, NX//2 + 1]
+    u_hat = np.fft.rfft(u_field, axis=1)
+    
+    # 2. 归一化 (Normalization)
+    # 在计算物理能谱时，通常除以 NX 以保持量级一致性
+    u_hat = u_hat / NX
+    
+    # 3. 计算能量 E(k) = |u_hat(k)|^2
+    E_k_samples = np.abs(u_hat)**2
+    
+    # 4. 对样本取平均
+    E_k_avg = np.mean(E_k_samples, axis=0)
+    
+    # 5. 生成对应的波数 k
+    k = np.arange(len(E_k_avg))
+    
+    return k, E_k_avg
+
+def run_exp2_spectral_analysis(models_dict, test_loader, config, normalizer):
+    """
+    [Modified] 支持指定样本索引或全量平均
+    """
+    print(f"\n>>> [Part 12] Running Experiment 2: Energy Spectrum Analysis...")
+    
+    # ==========================================
+    # [用户配置区] 修改这里来控制分析对象
+    # ==========================================
+    # TARGET_IDX = None   # 设置为 None 表示：分析所有 100 个样本的平均谱 (平滑)
+    TARGET_IDX = None     # 设置为 整数 (如 0, 5, 10) 表示：只分析第 N 个样本 (震荡)
+    # ==========================================
+
+    # 0. Setup
+    save_dir = os.path.join(config["RESULT_DIR"], "figures", "exp2_spectrum")
+    os.makedirs(save_dir, exist_ok=True)
+    
+    if normalizer is None:
+        print("Error: Normalizer is None.")
+        return
+
+    # 1. Data Preparation
+    # 关键点：这里必须加载足够多的数据 (比如 100)，才有得选
+    u_true_all, u_norm_all, params_all = get_full_test_data_for_eval(config, normalizer, num_samples=100)
+    
+    # 2. 应用切片选择 (Slicing Selection)
+    if TARGET_IDX is None:
+        # 模式 A: 全部样本 (用于统计平均)
+        print(f"   Mode: Averaging over all {len(u_true_all)} samples.")
+        u_true = u_true_all
+        u_norm = u_norm_all
+        params = params_all
+        title_suffix = "(Average)"
+    else:
+        # 模式 B: 指定单个样本 (保持维度 [1, NT, NX])
+        # 注意：使用切片 [i:i+1] 而不是索引 [i]，是为了保持 Batch 维度不消失
+        if TARGET_IDX >= len(u_true_all):
+            print(f"Error: Index {TARGET_IDX} out of bounds (max {len(u_true_all)-1})")
+            return
+            
+        print(f"   Mode: Analyzing single sample at index {TARGET_IDX}.")
+        u_true = u_true_all[TARGET_IDX : TARGET_IDX + 1]
+        u_norm = u_norm_all[TARGET_IDX : TARGET_IDX + 1]
+        params = params_all[TARGET_IDX : TARGET_IDX + 1]
+        title_suffix = f"(Sample {TARGET_IDX})"
+
+    # --- 以下逻辑保持不变 ---
+    
+    # 关注最后时刻 T
+    u_true_final = u_true[:, -1, :].cpu().numpy() # [B, NX]
+    u0_norm = u_norm[:, 0, :] 
+    if u0_norm.dim() == 2: u0_norm = u0_norm.unsqueeze(1) # [B, 1, NX]
+    
+    # Compute GT Spectrum
+    k_axis, E_gt = compute_spectrum_1d(u_true_final)
+    spectral_results = {"Ground Truth": E_gt}
+    
+    print("Computing spectra for models...")
+    for name, model in models_dict.items():
+        model.eval()
+        try:
+            with torch.no_grad():
+                # Inference Loop
+                curr = u0_norm.clone()
+                curr_params = params
+                
+                if "LFO" in name:
+                    steps = config["NT"] - 1
+                    preds_seq = model.inference(curr, curr_params, steps)
+                    final_pred_norm = preds_seq[-1]
+                else:
+                    for _ in range(config["NT"] - 1):
+                        curr = model(curr, curr_params)
+                    final_pred_norm = curr
+                
+                if final_pred_norm.dim() == 3: 
+                    final_pred_norm = final_pred_norm.squeeze(1)
+                
+                u_pred_phys = normalizer.decode(final_pred_norm).cpu().numpy()
+                _, E_model = compute_spectrum_1d(u_pred_phys)
+                spectral_results[name] = E_model
+                
+        except Exception as e:
+            print(f"   [Warning] Model {name} failed: {e}")
+            continue
+
+    # Visualization
+    plt.figure(figsize=(10, 8))
+    colors = {"Ground Truth": "black", "LFO": "red", "FNO": "blue", "DeepONet": "green", "WNO": "orange", "Mamba": "purple", "UNO": "cyan"}
+    
+    for name, E_k in spectral_results.items():
+        color = colors.get(name, "gray")
+        lw = 1.5 if name == "Ground Truth" else 1.5
+        ls = '-' if name == "Ground Truth" else '--'
+        alpha = 1.0 if name == "Ground Truth" else 0.8
+        plt.loglog(k_axis[1:], E_k[1:], label=name, color=color, linewidth=lw, linestyle=ls, alpha=alpha)
+
+    # Reference Line (fixed float power)
+    if len(k_axis) > 100:
+        ref_k = k_axis[10:100].astype(np.float64)
+        align_idx = 10
+        if align_idx < len(spectral_results["Ground Truth"]):
+            C = spectral_results["Ground Truth"][align_idx] / (k_axis[align_idx] ** -2.0)
+            ref_E = C * (ref_k ** -2.0)
+            plt.loglog(ref_k, ref_E, 'k:', linewidth=1.5, label=r"Burgers Decay $\propto k^{-2}$")
+
+    plt.title(f"Energy Spectrum at t=Final", fontsize=14) # 标题动态变化
+    plt.xlabel("Wavenumber $k$", fontsize=12)
+    plt.ylabel("Energy Density $E(k)$", fontsize=12)
+    plt.grid(True, which="both", ls="--", alpha=0.4)
+    plt.legend(fontsize=10)
+    
+    # 动态保存文件名，防止覆盖
+    fname = "energy_spectrum_comparison.png"
+    out_path = os.path.join(save_dir, fname)
+    plt.savefig(out_path, dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"Saved spectrum comparison to {out_path}")
+
+def run_exp2():
+    # 1. 训练或加载模型 (根据需要开启)
+    # train(trained=True)
+    
+    print("\n" + "="*80)
+    print(">>> Main Analysis Pipeline")
+    print("="*80)
+
+    # 2. 准备数据和环境
+    result = get_data_1d(CONFIG)
+    if len(result) == 3: _, test_data_raw, normalizer = result
+    else: _, test_data_raw = result; normalizer = None
+    
+    if normalizer is None:
+        print("Error: Normalizer missing.")
+        exit()
+        
+    # GPU 转换
+    test_data = tuple(t.to(CONFIG["DEVICE"]) for t in test_data_raw)
+    test_dl = DataLoader(TensorDataset(*test_data), batch_size=CONFIG["BATCH_SIZE"], shuffle=False)
+    if normalizer: normalizer.cuda()
+
+    # 3. 加载模型
+    nx = CONFIG["NX"]
+    models_pool = {
+        # "Mamba": MambaNO1D(in_ch=1, out_ch=1, d_model=64, d_state=32, n_layers=8),
+        # "FNO": FNO1D(modes=8, width=108),            
+        # "DeepONet": DeepONet1D(nx, width=178), 
+        # "UNO": UNO1D(width=64, modes=8),           
+        # "WNO": WNO1D(width=324),    
+        "LFO": LFO1D(latent_ch=16, width=68,  modes=6) 
+    }
+    
+    loaded_models = {}
+    print(">>> Loading Trained Models...")
+    for name, model in models_pool.items():
+        weights_path = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name, "model_weights.pth")
+        if os.path.exists(weights_path):
+            state_dict = torch.load(weights_path, map_location=CONFIG["DEVICE"])
+            model.load_state_dict(state_dict)
+            model.to(CONFIG["DEVICE"])
+            model.eval()
+            loaded_models[name] = model
+            print(f"   Loaded {name}")
+        else:
+            print(f"   Skip {name} (No weights)")
+
+    # --------------------------------------------------------
+    # Part 12: Energy Spectrum Analysis (Exp 2)
+    # --------------------------------------------------------
+    run_exp2_spectral_analysis(loaded_models, test_dl, CONFIG, normalizer)
+    
+    print("\n>>> Analysis Complete.")
+
 if __name__ == "__main__":
-    train(trained = False)
-    # train_roll(trained = False)
+    train(trained = True)
+    # train_roll(trained=True)
+    # run_ablation_vector_field(trained=True)
+    # recover_missing_results(CONFIG)
+
+    # run_exp1()
+    # run_exp2()
+

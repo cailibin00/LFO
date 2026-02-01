@@ -89,6 +89,97 @@ def run_single_ks_sim(seed, nx, nt, t_max, L_len):
     return np.stack(traj, axis=-1).astype(np.float32)
 
 # ==========================================
+# NS 2D 独立 Worker (用于多进程并行)
+# ==========================================
+def run_single_ns_worker(seed, nx, nt, Re, t_step):
+    """
+    Navier-Stokes 2D 的独立仿真单元
+    Re: 雷诺数
+    t_step: 记录数据的时间间隔 (物理时间)
+    """
+    np.random.seed(seed)
+    
+    # 物理参数
+    nu = 1.0/Re
+    ny = nx
+    L = 1.0
+    
+    # 时间步设置
+    # sim_dt 需要足够小以满足 CFL 条件和精度
+    # Re 越大，流动越剧烈，通常需要更小的时间步，这里取保守值 1e-3
+    sim_dt = 1e-3
+    record_steps = int(t_step / sim_dt)
+    
+    # 网格
+    x = np.linspace(0, L, nx, endpoint=False)
+    y = np.linspace(0, L, ny, endpoint=False)
+    X, Y = np.meshgrid(x, y, indexing='ij')
+    
+    # 波数
+    kx = 2 * np.pi * fftfreq(nx, d=L/nx)
+    ky = 2 * np.pi * fftfreq(ny, d=L/ny)
+    KX, KY = np.meshgrid(kx, ky, indexing='ij')
+    K2 = KX**2 + KY**2
+    K2[0,0] = 1e-10 # 防止除零
+    
+    # 强迫项 (Forcing) - 确定性
+    f_real = 0.1 * (np.sin(2*np.pi*(X+Y)) + np.cos(2*np.pi*(X+Y)))
+    f_hat = fft2(f_real)
+    
+    # 初始条件: 高斯随机场
+    # 这里内联简单的 GRF 生成以避免依赖 self
+    alpha = 2.5
+    tau = 3.0
+    sqrt_eig = (4 * np.pi**2 * K2 + tau**2)**(-alpha/2.0)
+    sqrt_eig[0,0] = 0.0
+    xi = np.random.randn(nx, nx) + 1j * np.random.randn(nx, nx)
+    w0 = np.real(ifft2(sqrt_eig * xi))
+    
+    w_hat = fft2(w0)
+    
+    # 记录轨迹
+    traj = [w0]
+    
+    # 预计算 Crank-Nicolson 因子
+    factor = 0.5 * nu * K2 * sim_dt
+    num = 1.0 - factor
+    denom = 1.0 + factor
+    
+    # 主循环
+    for t in range(nt):
+        for _ in range(record_steps):
+            # 1. 求解流函数 psi_hat = w_hat / K2
+            psi_hat = w_hat / K2
+            
+            # 2. 计算速度 (谱空间)
+            # u = psi_y -> iky * psi
+            # v = -psi_x -> -ikx * psi
+            u_hat = 1j * KY * psi_hat
+            v_hat = -1j * KX * psi_hat
+            
+            # 3. 转回物理空间计算非线性项 (Advection)
+            u = np.real(ifft2(u_hat))
+            v = np.real(ifft2(v_hat))
+            
+            w_x = np.real(ifft2(1j * KX * w_hat))
+            w_y = np.real(ifft2(1j * KY * w_hat))
+            
+            # Advection = u * w_x + v * w_y
+            advection = u * w_x + v * w_y
+            advection_hat = fft2(advection)
+            
+            # 4. Crank-Nicolson Update
+            # RHS = (1 - factor)*w_old - dt*Adv + dt*f
+            rhs = num * w_hat - sim_dt * advection_hat + sim_dt * f_hat
+            w_hat = rhs / denom
+        
+        # 记录当前帧
+        traj.append(np.real(ifft2(w_hat)))
+    
+    # 堆叠并转为 float32
+    return np.stack(traj, axis=-1).astype(np.float32)
+
+# ==========================================
 # 独立 Worker 函数 (用于多进程并行)
 # ==========================================
 def run_single_cgl_worker(seed, nx, nt, t_max):
@@ -532,83 +623,141 @@ class PDEGenerator:
     # Method: Crank-Nicolson for Viscous, Pseudo-Spectral for Advection
     # Corresponds to FNO paper setup
     # =========================================================================
-    def generate_ns_2d(self, n_samples=20, nx=64, nt=50, Re=1000, t_step=1.0):
-        """
-        Generates 2D Navier-Stokes data. 
-        Note: This is computationally heavier. Default samples set low.
-        Re=1000 (nu=1e-3). Time step is recording step (simulation dt is smaller).
-        """
-        print(f"\n[4/5] Generating Navier-Stokes 2D (Re={Re})...")
-        nu = 1/Re
-        ny = nx
-        L = 1.0
+    # def generate_ns_2d(self, n_samples=20, nx=64, nt=50, Re=1000, t_step=1.0):
+    #     """
+    #     Generates 2D Navier-Stokes data. 
+    #     Note: This is computationally heavier. Default samples set low.
+    #     Re=1000 (nu=1e-3). Time step is recording step (simulation dt is smaller).
+    #     """
+    #     print(f"\n[4/5] Generating Navier-Stokes 2D (Re={Re})...")
+    #     nu = 1/Re
+    #     ny = nx
+    #     L = 1.0
         
-        # Simulation parameters
-        sim_dt = 1e-3
-        record_steps = int(t_step / sim_dt)
+    #     # Simulation parameters
+    #     sim_dt = 1e-3
+    #     record_steps = int(t_step / sim_dt)
         
-        # Grid
-        x = np.linspace(0, L, nx, endpoint=False)
-        y = np.linspace(0, L, ny, endpoint=False)
-        X, Y = np.meshgrid(x, y, indexing='ij')
+    #     # Grid
+    #     x = np.linspace(0, L, nx, endpoint=False)
+    #     y = np.linspace(0, L, ny, endpoint=False)
+    #     X, Y = np.meshgrid(x, y, indexing='ij')
         
-        # Wavenumbers
-        kx = 2 * np.pi * fftfreq(nx, d=L/nx)
-        ky = 2 * np.pi * fftfreq(ny, d=L/ny)
-        KX, KY = np.meshgrid(kx, ky, indexing='ij')
-        K2 = KX**2 + KY**2
-        K2[0,0] = 1e-10 # Avoid division by zero
+    #     # Wavenumbers
+    #     kx = 2 * np.pi * fftfreq(nx, d=L/nx)
+    #     ky = 2 * np.pi * fftfreq(ny, d=L/ny)
+    #     KX, KY = np.meshgrid(kx, ky, indexing='ij')
+    #     K2 = KX**2 + KY**2
+    #     K2[0,0] = 1e-10 # Avoid division by zero
         
-        # Forcing (Deterministic, standard benchmark forcing)
-        # f(x,y) = 0.1 * (sin(2pi(x+y)) + cos(2pi(x+y)))
-        f_real = 0.1 * (np.sin(2*np.pi*(X+Y)) + np.cos(2*np.pi*(X+Y)))
-        f_hat = fft2(f_real)
+    #     # Forcing (Deterministic, standard benchmark forcing)
+    #     # f(x,y) = 0.1 * (sin(2pi(x+y)) + cos(2pi(x+y)))
+    #     f_real = 0.1 * (np.sin(2*np.pi*(X+Y)) + np.cos(2*np.pi*(X+Y)))
+    #     f_hat = fft2(f_real)
         
-        data_w = [] # Vorticity
+    #     data_w = [] # Vorticity
         
-        for _ in tqdm(range(n_samples)):
-            # Initial Condition: Random Gaussian field
-            w0 = self._gaussian_random_field_2d(nx)
-            w_hat = fft2(w0)
+    #     for _ in tqdm(range(n_samples)):
+    #         # Initial Condition: Random Gaussian field
+    #         w0 = self._gaussian_random_field_2d(nx)
+    #         w_hat = fft2(w0)
             
-            traj = [w0]
+    #         traj = [w0]
             
-            # Solver Loop
-            for t in range(nt):
-                for sub_step in range(record_steps):
-                    # Compute Stream Function psi: -Lap(psi) = w  => psi_hat = w_hat / K2
-                    psi_hat = w_hat / K2
+    #         # Solver Loop
+    #         for t in range(nt):
+    #             for sub_step in range(record_steps):
+    #                 # Compute Stream Function psi: -Lap(psi) = w  => psi_hat = w_hat / K2
+    #                 psi_hat = w_hat / K2
                     
-                    # Velocity in Fourier: u = psi_y, v = -psi_x
-                    # u_hat = i ky psi_hat, v_hat = -i kx psi_hat
-                    u_hat = 1j * KY * psi_hat
-                    v_hat = -1j * KX * psi_hat
+    #                 # Velocity in Fourier: u = psi_y, v = -psi_x
+    #                 # u_hat = i ky psi_hat, v_hat = -i kx psi_hat
+    #                 u_hat = 1j * KY * psi_hat
+    #                 v_hat = -1j * KX * psi_hat
                     
-                    # Compute advection (u*w_x + v*w_y) in Real Space
-                    u = np.real(ifft2(u_hat))
-                    v = np.real(ifft2(v_hat))
+    #                 # Compute advection (u*w_x + v*w_y) in Real Space
+    #                 u = np.real(ifft2(u_hat))
+    #                 v = np.real(ifft2(v_hat))
                     
-                    w_x = np.real(ifft2(1j * KX * w_hat))
-                    w_y = np.real(ifft2(1j * KY * w_hat))
+    #                 w_x = np.real(ifft2(1j * KX * w_hat))
+    #                 w_y = np.real(ifft2(1j * KY * w_hat))
                     
-                    advection = u * w_x + v * w_y
-                    advection_hat = fft2(advection)
+    #                 advection = u * w_x + v * w_y
+    #                 advection_hat = fft2(advection)
                     
-                    # Crank-Nicolson Update
-                    # (1 + 0.5*nu*K2*dt) w_new = (1 - 0.5*nu*K2*dt) w_old - dt*Advection + dt*f
-                    factor = 0.5 * nu * K2 * sim_dt
-                    num = 1.0 - factor
-                    denom = 1.0 + factor
+    #                 # Crank-Nicolson Update
+    #                 # (1 + 0.5*nu*K2*dt) w_new = (1 - 0.5*nu*K2*dt) w_old - dt*Advection + dt*f
+    #                 factor = 0.5 * nu * K2 * sim_dt
+    #                 num = 1.0 - factor
+    #                 denom = 1.0 + factor
                     
-                    rhs = num * w_hat - sim_dt * advection_hat + sim_dt * f_hat
-                    w_hat = rhs / denom
+    #                 rhs = num * w_hat - sim_dt * advection_hat + sim_dt * f_hat
+    #                 w_hat = rhs / denom
                 
-                traj.append(np.real(ifft2(w_hat)))
+    #             traj.append(np.real(ifft2(w_hat)))
             
-            data_w.append(np.stack(traj, axis=-1)) # [x, y, t]
+    #         data_w.append(np.stack(traj, axis=-1)) # [x, y, t]
             
-        self._save('NavierStokes_2D', {'w': np.array(data_w), 't': np.linspace(0, nt*t_step, nt+1)})
+    #     self._save('NavierStokes_2D', {'w': np.array(data_w), 't': np.linspace(0, nt*t_step, nt+1)})
+    def generate_ns_2d(self, Re_list=[100, 1000, 10000], n_samples_per_re=1000, nx=64, nt=20, t_step=1.0):
+        """
+        生成 2D Navier-Stokes 数据，支持多个 Reynolds 数。
+        每个 Re 独立保存为一个 .mat 文件以节省内存。
+        """
+        import multiprocessing
+        
+        # 计算核心数，预留一点给系统
+        num_cores = max(1, multiprocessing.cpu_count() - 2)
+        print(f"\n[4/5] Generating Navier-Stokes 2D (Multi-Re: {Re_list})")
+        print(f"      Compute: {num_cores} workers (Parallel CPU)")
+        
+        # 遍历每个雷诺数工况
+        for Re in Re_list:
+            print(f"\n   >>> Processing Re={Re} ...")
+            
+            data_w = []
+            seeds = np.random.randint(0, 1000000, size=n_samples_per_re)
+            
+            # 并行计算当前 Re 的所有样本
+            with ProcessPoolExecutor(max_workers=num_cores) as executor:
+                futures = [
+                    executor.submit(run_single_ns_worker, seed, nx, nt, Re, t_step)
+                    for seed in seeds
+                ]
+                
+                # 使用 tqdm 显示进度
+                for future in tqdm(futures, total=n_samples_per_re, desc=f"Re={Re}"):
+                    try:
+                        res = future.result()
+                        data_w.append(res)
+                    except Exception as e:
+                        print(f"Error: {e}")
 
+            if not data_w:
+                print(f"   [Warning] No data generated for Re={Re}")
+                continue
+
+            # 堆叠数据: [N_samples, H, W, T]
+            print(f"   Stacking data for Re={Re}...")
+            final_w = np.stack(data_w, axis=0)
+            
+            # 构造保存字典
+            save_dict = {
+                'w': final_w,
+                't': np.linspace(0, nt*t_step, nt+1),
+                'nx': nx,
+                'Re': Re,
+                'visc': 1.0/Re
+            }
+            
+            # 立即保存并释放内存
+            filename = f"NavierStokes_2D_Re{Re}" # _save 会自动添加 .mat
+            self._save(filename, save_dict)
+            
+            # 手动清理内存
+            del data_w
+            del final_w
+            print(f"   [Done] Saved {filename}.mat")
 
     # =========================================================================
     # 7. 2D Shallow Water Equations (SWE)
@@ -987,6 +1136,7 @@ class PDEGenerator:
         xi = np.random.randn(nx, nx) + 1j * np.random.randn(nx, nx)
         return np.real(ifft2(sqrt_eig * xi))
 
+
 if __name__ == "__main__":
     # Create generator
     gen = PDEGenerator()
@@ -1013,12 +1163,19 @@ if __name__ == "__main__":
     # # 质量: nx=64 是 SciML 领域的标准 benchmark 分辨率
     # # 注意：在单核 CPU 上运行这行代码可能需要数小时。请确保有足够时间或在服务器运行。
     # gen.generate_ns_2d(n_samples=1000, nx=64, nt=20, Re=1000) 
+    gen.generate_ns_2d(
+        Re_list=[100, 1000, 10000], 
+        n_samples_per_re=1000, 
+        nx=64, 
+        nt=20, 
+        t_step=1.0
+    )
 
     # 8. SWE (2D) [新增]
     # gen.generate_swe_2d(n_samples=1000, nx=64, nt=20)
 
     # 9. CGL (2D) [新增]
-    gen.generate_cgl_2d(n_samples=1000, nx=128, nt=20 , t_max=2.0)
+    # gen.generate_cgl_2d(n_samples=1000, nx=128, nt=20 , t_max=2.0)
     
     # 5. Gray-Scott (2D): 中等速度
     # 质量: 捕捉图灵斑图的精细结构
@@ -1026,3 +1183,6 @@ if __name__ == "__main__":
 
     # 6. KS_2D
     # gen.generate_ks_2d(n_samples=1200, nx=128, nt=20)
+
+
+

@@ -133,8 +133,8 @@ def get_data_1d(config):
     total_samples = u.shape[0]
     train_size = int(total_samples * config["TRAIN_RATIO"])
 
-    x_train = u[:train_size//3]
-    p_train = P[:train_size//3]
+    x_train = u[:train_size]
+    p_train = P[:train_size]
     
     x_test = u[train_size:] 
     p_test = P[train_size:]

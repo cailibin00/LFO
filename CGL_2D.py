@@ -1052,7 +1052,7 @@ def train_baseline(model, model_name, train_loader, test_loader, config, normali
     
     for epoch in range(config["EPOCHS"]):
         from tqdm import tqdm
-        pbar = tqdm(train_loader, desc=f"Ep {epoch+1}/{config["EPOCHS"]}", leave=False)
+        pbar = tqdm(train_loader, desc=f"Ep {epoch+1}/{config['EPOCHS']}", leave=False)
 
         model.train()
         total_loss = 0

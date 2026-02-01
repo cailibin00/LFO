@@ -24,7 +24,7 @@ CONFIG = {
     "SEED": 42,
     "DEVICE": torch.device("cuda:1" if torch.cuda.is_available() else "cpu"),
     "DATA_DIR": "generated_data",
-    "RESULT_DIR": "results_2d",
+    "RESULT_DIR": "results_lossParmas",
     
     "NX": 64, "NY": 64, "NT": 20, 
     # [MODIFIED] 添加 LX 和 LY 以解决 KeyError，对应 NS-2D 的物理尺寸
@@ -1051,7 +1051,7 @@ def train_baseline(model, model_name, train_loader, test_loader, config, normali
         model.train()
         total_loss = 0
         from tqdm import tqdm
-        pbar = tqdm(train_loader, desc=f"Ep {epoch+1}/{config["EPOCHS"]}", leave=False)
+        pbar = tqdm(train_loader, desc=f"Ep {epoch+1}/{config['EPOCHS']}", leave=False)
         for bx, _, bp in train_loader:
             bx = bx.to(config["DEVICE"])
             bp = bp.to(config["DEVICE"])
@@ -2048,8 +2048,843 @@ def test():
     for name, model in models.items():
         print(f"Initialized {name}: {count_parameters(model)} params")
 
+# ==============================================================================
+# 9. 消融实验二：向量场架构 (SPS vs Conv vs MLP)
+# ==============================================================================
+class LatentFlowConv2D(nn.Module):
+    """
+    Baseline A: 局部卷积向量场 (Local Convolution)
+    移除频域全局混合 (FFT)，使用标准的 3x3 卷积，仅具备局部感受野。
+    保留了 Mixup 接口 (lam) 以兼容 LFO 的训练逻辑。
+    """
+    def __init__(self, latent_ch=16, base_ch=32, cond_dim=16, modes=None):
+        super().__init__()
+        # modes 参数在此处仅为了保持接口签名一致，实际不使用
+        self.cond_mlp = nn.Sequential(nn.Linear(2, cond_dim), nn.SiLU(), nn.Linear(cond_dim, cond_dim), nn.SiLU())
+        
+        # Input channels = latent + 1 (lambda) + cond_dim
+        in_ch = latent_ch + 1 + cond_dim
+        
+        # 输入投影
+        self.conv0 = nn.Conv2d(in_ch, base_ch, 1)
+        
+        # 核心动力学层: 使用 3x3 卷积替代 SpectralConv
+        # Padding=1 保持空间维度不变
+        self.conv1 = nn.Conv2d(base_ch, base_ch, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(base_ch, base_ch, kernel_size=3, padding=1)
+        
+        # 输出投影
+        self.conv_out = nn.Conv2d(base_ch, latent_ch, 1)
+        self.act = nn.GELU()
+
+    def forward(self, z, lam, params):
+        B, C, H, W = z.shape
+        
+        # 1. Process Conditions (Physics Params)
+        cond = self.cond_mlp(params).view(B, -1, 1, 1).expand(B, -1, H, W)
+        
+        # 2. Process Lambda (Mixup Coeff)
+        # 必须处理，因为 train_lfo_strict 会传入 random lambda
+        if lam.dim() == 1:
+            lam_map = lam.view(B, 1, 1, 1).expand(B, 1, H, W)
+        else:
+            lam_map = lam
+            
+        # 3. Concatenate: [z, lambda, cond]
+        x = torch.cat([z, lam_map, cond], dim=1)
+        
+        # 4. Evolution (Local Convolution)
+        x = self.act(self.conv0(x))
+        x = self.act(self.conv1(x)) # Layer 1 (Local)
+        x = self.act(self.conv2(x)) # Layer 2 (Local)
+        
+        return self.conv_out(x)
+
+class LatentFlowMLP2D(nn.Module):
+    """
+    Baseline B: 逐点/全连接向量场 (Pointwise MLP)
+    移除所有空间交互，仅使用 1x1 卷积。潜空间中每个点独立演化。
+    """
+    def __init__(self, latent_ch=16, base_ch=32, cond_dim=16, modes=None):
+        super().__init__()
+        self.cond_mlp = nn.Sequential(nn.Linear(2, cond_dim), nn.SiLU(), nn.Linear(cond_dim, cond_dim), nn.SiLU())
+        
+        in_ch = latent_ch + 1 + cond_dim
+        
+        # 输入投影
+        self.conv0 = nn.Conv2d(in_ch, base_ch, 1)
+        
+        # 核心动力学层: 使用 1x1 卷积 (等价于 Pointwise MLP)
+        self.conv1 = nn.Conv2d(base_ch, base_ch, kernel_size=1)
+        self.conv2 = nn.Conv2d(base_ch, base_ch, kernel_size=1)
+        
+        # 输出投影
+        self.conv_out = nn.Conv2d(base_ch, latent_ch, 1)
+        self.act = nn.GELU()
+
+    def forward(self, z, lam, params):
+        B, C, H, W = z.shape
+        
+        # 1. Condition
+        cond = self.cond_mlp(params).view(B, -1, 1, 1).expand(B, -1, H, W)
+        
+        # 2. Lambda
+        if lam.dim() == 1:
+            lam_map = lam.view(B, 1, 1, 1).expand(B, 1, H, W)
+        else:
+            lam_map = lam
+            
+        # 3. Concat
+        x = torch.cat([z, lam_map, cond], dim=1)
+        
+        # 4. Evolution (Pointwise, No Spatial Interaction)
+        x = self.act(self.conv0(x))
+        x = self.act(self.conv1(x))
+        x = self.act(self.conv2(x))
+        
+        return self.conv_out(x)
+
+class LFO_Conv_2D(LFO2D):
+    def __init__(self, in_ch=1, out_ch=1, width=32, modes=16, latent_ch=16):
+        # 初始化父类
+        super().__init__(in_ch, out_ch, width, modes, latent_ch)
+        # 覆盖 self.vf 为 Conv 版本
+        self.vf = LatentFlowConv2D(latent_ch=latent_ch, base_ch=width, cond_dim=16, modes=modes)
+
+class LFO_MLP_2D(LFO2D):
+    def __init__(self, in_ch=1, out_ch=1, width=32, modes=16, latent_ch=16):
+        # 初始化父类
+        super().__init__(in_ch, out_ch, width, modes, latent_ch)
+        # 覆盖 self.vf 为 MLP 版本
+        self.vf = LatentFlowMLP2D(latent_ch=latent_ch, base_ch=width, cond_dim=16, modes=modes)
+
+# ==============================================================================
+# 10. 消融实验三：ResNet Baseline (Ablation for Encoder/Decoder)
+# ==============================================================================
+class ResidualBlock2D(nn.Module):
+    """
+    标准的 2D 残差块，保持空间维度不变 (No stride, No pooling)。
+    Structure: Input -> Conv(3x3) -> SiLU -> Conv(3x3) + Input
+    """
+    def __init__(self, channels):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.act = nn.SiLU() # SiLU (Swish) 也就是 x * sigmoid(x)，在物理模型中表现通常优于 ReLU
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+
+    def forward(self, x):
+        residual = x
+        out = self.act(self.conv1(x))
+        out = self.conv2(out)
+        return out + residual
+
+class ResNetEncoder2D(nn.Module):
+    """
+    ResNet 版本的 Encoder，用于替代 FNOEncoder2D。
+    接口严格对齐：
+    1. 自动拼接 Grid 坐标 (in_ch -> in_ch + 2)
+    2. 输出维度 [B, latent_ch, H, W]
+    """
+    def __init__(self, in_ch=1, latent_ch=16, width=32, depth=6):
+        super().__init__()
+        # input dim = in_ch + 2 (grid x, grid y)
+        self.fc_in = nn.Conv2d(in_ch + 2, width, 1)
+        
+        self.layers = nn.ModuleList([
+            ResidualBlock2D(width) for _ in range(depth)
+        ])
+        
+        self.fc_out = nn.Sequential(
+            nn.Conv2d(width, width, 1),
+            nn.SiLU(),
+            nn.Conv2d(width, latent_ch, 1)
+        )
+
+    def forward(self, u):
+        # 1. Coordinate Encoding (Strictly matching FNOEncoder2D logic)
+        B, C, H, W = u.shape
+        gridx = torch.linspace(0, 1, W, device=u.device).view(1, 1, 1, W).expand(B, 1, H, W)
+        gridy = torch.linspace(0, 1, H, device=u.device).view(1, 1, H, 1).expand(B, 1, H, W)
+        x = torch.cat([u, gridx, gridy], dim=1)
+        
+        # 2. Lift
+        x = self.fc_in(x)
+        
+        # 3. ResNet Backbone
+        for layer in self.layers:
+            x = layer(x)
+            
+        # 4. Project to Latent
+        return self.fc_out(x)
+
+class ResNetDecoder2D(nn.Module):
+    """
+    ResNet 版本的 Decoder，用于替代 FNODecoder2D。
+    接口严格对齐：输入 [B, latent_ch, H, W]，输出 [B, out_ch, H, W]。
+    """
+    def __init__(self, latent_ch=16, out_ch=1, width=32, depth=6):
+        super().__init__()
+        self.fc_in = nn.Conv2d(latent_ch, width, 1)
+        
+        self.layers = nn.ModuleList([
+            ResidualBlock2D(width) for _ in range(depth)
+        ])
+        
+        self.fc_out = nn.Sequential(
+            nn.Conv2d(width, width // 2, 1),
+            nn.SiLU(),
+            nn.Conv2d(width // 2, out_ch, 1)
+        )
+
+    def forward(self, z):
+        x = self.fc_in(z)
+        for layer in self.layers:
+            x = layer(x)
+        return self.fc_out(x)
+
+# 辅助包装类：为了方便在 train 函数中一键替换，我们派生一个 LFO 版本
+class LFO2D_ResNet(LFO2D):
+    def __init__(self, in_ch=1, out_ch=1, latent_ch=16, width=32, depth=6, modes=None):
+        # 初始化父类，但在之后立即覆盖 enc 和 dec
+        # modes 参数在这里被忽略，仅为了兼容接口调用 (Flow 模块仍然需要 modes，由父类处理)
+        # 注意：Flow 模块 (self.vf) 仍然保持原来的 Spectral 实现，这是为了控制变量
+        super().__init__(in_ch, out_ch, width, modes=12 if modes is None else modes, latent_ch=latent_ch) 
+        
+        # 覆盖为 ResNet 实现
+        self.enc = ResNetEncoder2D(in_ch=in_ch, latent_ch=latent_ch, width=width, depth=depth)
+        self.dec = ResNetDecoder2D(latent_ch=latent_ch, out_ch=out_ch, width=width, depth=depth)
+
+def run_ablation_vector_field_2d(trained=True):
+    """
+    执行消融实验：对比 SPS (Ours), Conv, MLP 三种向量场架构在 2D NS 方程上的效果。
+    """
+    print("\n" + "="*60)
+    print(">>> STARTING ABLATION STUDY: VECTOR FIELD ARCHITECTURE (2D)")
+    print("="*60)
+    
+    # 1. 数据准备 (Strictly following train() logic)
+    result = get_data_2d_diverse(CONFIG)
+    if len(result) == 3: 
+        train_data, test_data, normalizer = result
+    else: 
+        train_data, test_data = result; normalizer = None
+
+    print("Moving data to GPU memory...")
+    dev = CONFIG["DEVICE"]
+    # Manual unpacking and moving as per train()
+    train_data = (train_data[0].to(dev), train_data[1].to(dev), train_data[2].to(dev))
+    test_data = (test_data[0].to(dev), test_data[1].to(dev), test_data[2].to(dev))
+    if normalizer: normalizer.cuda()
+    
+    train_dl = DataLoader(TensorDataset(*train_data), batch_size=CONFIG["BATCH_SIZE"], shuffle=True)
+    test_dl = DataLoader(TensorDataset(*test_data), batch_size=CONFIG["BATCH_SIZE"], shuffle=False)
+    dx = CONFIG["LX"] / CONFIG["NX"]
+
+    # 2. GT Vis Setup
+    gt_path = os.path.join(CONFIG["RESULT_DIR"], "ground_truth_vis.npy")
+    if not os.path.exists(gt_path):
+        print("Creating GT for viz...")
+        # Use first test sample
+        preds = [normalizer.decode(test_data[0][0:1]).cpu().numpy()] 
+        for i in range(CONFIG["NT"]):
+            preds.append(normalizer.decode(test_data[1][i:i+1]).cpu().numpy())
+        u_true_vis = np.concatenate(preds, axis=0) # [NT+1, C, H, W]
+        np.save(gt_path, u_true_vis)
+    else:
+        u_true_vis = np.load(gt_path)
+
+    # 3. 定义模型组 (参数量保持相似，latent_ch 和 width 统一)
+    # LFO_SPS 即原本的 LFO2D
+    # 统一使用较大的 width 和 latent_ch 以体现表达能力差异
+    ablation_cfg1 = {
+        "in_ch": 1, "out_ch": 1, 
+        "width": 48, "latent_ch": 12, "modes": 8
+    }
+    ablation_cfg = {
+        "in_ch": 1, "out_ch": 1, 
+        "width": 68, "latent_ch": 12, "modes": 8
+    }
+    
+    models = {
+        "LFO": LFO2D(in_ch=1, out_ch=1, width=68, modes=8, latent_ch=24),
+        "LFO_1": LFO2D(in_ch=1, out_ch=1, width=68, modes=8, latent_ch=24),
+        "LFO_2": LFO2D(in_ch=1, out_ch=1, width=68, modes=8, latent_ch=24),
+        "LFO_3": LFO2D(in_ch=1, out_ch=1, width=68, modes=8, latent_ch=24),
+        # "LFO_Conv": LFO_Conv_2D(**ablation_cfg),
+        # "LFO_MLP": LFO_MLP_2D(**ablation_cfg1),
+        # "LFO_RES":LFO2D_ResNet(in_ch=1, out_ch=1, width=68, depth=4, latent_ch=24, modes=4)
+    }
+
+    # 4. 训练与生成数据
+    if trained:
+        for name, model in models.items():
+            print(f"\n>>> Training Variant: {name} | Params: {count_parameters(model)}")
+            # 复用 LFO 专用训练函数
+            train_lfo_strict(model, name, train_dl, test_dl, CONFIG, normalizer)
+            
+            # [关键] 训练后立即生成全量评估数据
+            ckpt_path = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name)
+            if os.path.exists(ckpt_path):
+                ensure_eval_data_exists_2d(model, name, CONFIG, normalizer)
+    else:
+        print(">>> Skipping Training (Eval Only)...")
+        for name, model in models.items():
+            ckpt_path = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name)
+            if os.path.exists(ckpt_path):
+                 ensure_eval_data_exists_2d(model, name, CONFIG, normalizer)
+            else:
+                print(f"Skipping {name} (No checkpoint found)")
+
+    # 5. 结果对比与可视化
+    print("\n>>> Generating Ablation Report...")
+    
+    # 加载所有结果
+    loaded_results, loaded_preds_vis, loaded_preds_full, loaded_targets_full = load_experiments_2d(CONFIG)
+    
+    # [关键优化] 过滤结果字典，只保留本次消融实验相关的模型
+    target_keys = models.keys()
+    filtered_results = {k: v for k, v in loaded_results.items() if k in target_keys}
+    filtered_preds_vis = {k: v for k, v in loaded_preds_vis.items() if k in target_keys}
+    filtered_preds_full = {k: v for k, v in loaded_preds_full.items() if k in target_keys}
+    filtered_targets_full = {k: v for k, v in loaded_targets_full.items() if k in target_keys}
+    
+    if len(filtered_results) > 0:
+        # 调用核心分析函数
+        run_analysis_2d(filtered_results, filtered_preds_vis, filtered_preds_full, filtered_targets_full, u_true_vis, CONFIG)
+        print(f"\nAblation analysis complete. Check '{CONFIG['RESULT_DIR']}/figures' and csv files.")
+    else:
+        print("No ablation models found in checkpoints.")
+
+# ==============================================================================
+# 11. 探究模型内部机理一 (Experiment 1): 2D Latent Phase Space Visualization
+# ==============================================================================
+from sklearn.decomposition import PCA
+from mpl_toolkits.mplot3d import Axes3D
+import matplotlib.cm as cm
+import matplotlib.colors as mcolors
+import scipy.stats
+
+def group_test_data_by_re(test_loader, config, max_samples=50):
+    """
+    遍历 test_loader，根据物理参数 nu (bp[:, 0]) 将数据按 Reynolds 数分组。
+    
+    Args:
+        test_loader: 包含混合工况数据的 DataLoader
+        config: 配置字典
+        max_samples: 每个 Re 工况最多保留的样本数（防爆内存）
+    Returns:
+        grouped_data (dict): { re_int_val: {'x': Tensor[N, T, C, H, W], 'p': Tensor[N, 2]} }
+    """
+    grouped_lists = defaultdict(lambda: {'x': [], 'p': []})
+    
+    print(">>> Grouping test data by Reynolds number...")
+    
+    with torch.no_grad():
+        for batch in test_loader:
+            # 兼容不同的 unpack 方式 (x, y, p) 或 (x, p)
+            if len(batch) == 3:
+                bx, _, bp = batch
+            elif len(batch) == 2:
+                bx, bp = batch
+            else:
+                continue
+
+            # 遍历当前 batch 中的每个样本
+            for i in range(len(bx)):
+                # 提取参数: bp shape [Batch, 2], index 0 is nu
+                nu = bp[i, 0].item()
+                
+                # 计算 Re = 1/nu (防止除零)
+                if nu < 1e-9: continue
+                re_val = int(round(1.0 / nu))
+                
+                # 内存保护：每个工况只存 max_samples 个样本
+                if len(grouped_lists[re_val]['x']) < max_samples:
+                    # 保持维度 [1, T, C, H, W] 以便后续 cat
+                    grouped_lists[re_val]['x'].append(bx[i].unsqueeze(0))
+                    grouped_lists[re_val]['p'].append(bp[i].unsqueeze(0))
+
+    # 将列表转换为 Tensor
+    grouped_data = {}
+    for re_val, data_dict in grouped_lists.items():
+        if len(data_dict['x']) > 0:
+            x_tensor = torch.cat(data_dict['x'], dim=0).to(config["DEVICE"])
+            p_tensor = torch.cat(data_dict['p'], dim=0).to(config["DEVICE"])
+            grouped_data[re_val] = {'x': x_tensor, 'p': p_tensor}
+            print(f"   -> Found Re={re_val}: {len(data_dict['x'])} samples")
+            
+    return grouped_data
+
+def load_trained_model_2d(model_class, checkpoint_name, config, **model_kwargs):
+    """
+    2D 模型加载器：自动定位权重并加载到设备。
+    """
+    save_dir = os.path.join(config["RESULT_DIR"], "checkpoints", checkpoint_name)
+    weights_path = os.path.join(save_dir, "model_weights.pth")
+    
+    if not os.path.exists(weights_path):
+        print(f"   [Loader] Skip {checkpoint_name}: Weights not found at {weights_path}")
+        return None
+        
+    try:
+        model = model_class(**model_kwargs)
+        # map_location 确保兼容性
+        state_dict = torch.load(weights_path, map_location=config["DEVICE"])
+        model.load_state_dict(state_dict)
+        model.to(config["DEVICE"])
+        model.eval()
+        print(f"   [Loader] Success: Loaded {checkpoint_name}")
+        return model
+    except Exception as e:
+        print(f"   [Loader] Error loading {checkpoint_name}: {e}")
+        return None
+
+def run_exp1_latent_dynamics_2d(models_dict, main_model_key, test_loader, config, normalizer):
+    """
+    [Refactored] 按 Re 分组可视化潜空间动力学轨迹。
+    """
+    print(f"\n>>> [Part 11] Running 2D Latent Dynamics Probe (Stratified by Re)...")
+    
+    save_dir = os.path.join(config["RESULT_DIR"], "figures","exp1_mechanism")
+    os.makedirs(save_dir, exist_ok=True)
+    
+    if main_model_key not in models_dict:
+        print(f"   [Skip] Main model '{main_model_key}' not found. Observer required.")
+        return
+    
+    # LFO Encoder 作为观察者 (Observer)
+    lfo_model = models_dict[main_model_key]
+    observer_enc = lfo_model.enc
+    observer_enc.eval()
+    
+    # 1. 数据分组
+    grouped_data = group_test_data_by_re(test_loader, config, max_samples=5)
+    
+    # 2. 遍历每个 Re 工况
+    for re_val, data_batch in grouped_data.items():
+        print(f"   --- Analyzing Dynamics for Re={re_val} ---")
+        
+        start = 1
+        u_seq_gt = data_batch['x'][start:start+1] 
+        p_sample = data_batch['p'][start:start+1] 
+        # 对物理参数进行log处理，与训练时保持一致
+        p_sample_processed = preprocess_physics_params(p_sample, log=True)
+        T = u_seq_gt.shape[1]
+        
+        # --- Generate Trajectories ---
+        latent_trajs = {} 
+        
+        with torch.no_grad():
+            # A. Ground Truth 投影
+            z_gt_list = []
+            for t in range(T):
+                u_t = u_seq_gt[:, t] 
+                u_t_norm = normalizer.encode(u_t)
+                
+                # [FIXED] Encoder只接受一个参数，移除p_sample
+                z_map = observer_enc(u_t_norm) 
+                
+                z_vec = z_map.view(1, -1).cpu().numpy()
+                z_gt_list.append(z_vec)
+            latent_trajs["Ground Truth"] = np.concatenate(z_gt_list, axis=0)
+            
+            # B. Models 推演
+            for name, model in models_dict.items():
+                model.eval()
+                curr_norm = normalizer.encode(u_seq_gt[:, 0])
+                curr_traj_vecs = []
+                
+                # Record t=0
+                # [FIXED] Encoder只接受一个参数，移除p_sample
+                z_0_map = observer_enc(curr_norm)
+                
+                curr_traj_vecs.append(z_0_map.view(1, -1).cpu().numpy())
+                
+                if name == main_model_key:
+                    z_curr = z_0_map
+                    lam_zeros = torch.zeros(1, device=config["DEVICE"])
+                    dt_scale = p_sample_processed[:, 1].view(-1, 1, 1, 1) * 10.0
+                    
+                    for _ in range(T - 1):
+                        # [FIXED] 使用处理后的参数
+                        v = model.vf(z_curr, lam_zeros, p_sample_processed)
+                        z_curr = z_curr + v * dt_scale
+                        curr_traj_vecs.append(z_curr.view(1, -1).cpu().numpy())
+                        
+                else:
+                    u_curr = curr_norm
+                    for _ in range(T - 1):
+                        # [FIXED] 使用处理后的参数
+                        u_next = model(u_curr, p_sample_processed)
+                        u_curr = u_next
+                        
+                        # [FIXED] Encoder只接受一个参数，移除p_sample
+                        z_proj_map = observer_enc(u_next)
+                        
+                        curr_traj_vecs.append(z_proj_map.view(1, -1).cpu().numpy())
+                
+                latent_trajs[name] = np.concatenate(curr_traj_vecs, axis=0)
+
+        # --- PCA & Visualization ---
+        valid_data_list = []
+        valid_names = []
+        for name, data in latent_trajs.items():
+            if np.any(np.isnan(data)) or np.max(np.abs(data)) > 1e6:
+                continue
+            valid_data_list.append(data)
+            valid_names.append(name)
+            
+        if not valid_data_list: continue
+
+        combined_data = np.concatenate(valid_data_list, axis=0)
+        pca = PCA(n_components=3)
+        pca_result = pca.fit_transform(combined_data)
+        
+        fig = plt.figure(figsize=(10, 8))
+        ax = fig.add_subplot(111, projection='3d')
+        
+        colors_map = {
+            "Ground Truth": "red", main_model_key: "black", "LFO_inter": "magenta",
+            "FNO": "blue", "DeepONet": "green", "WNO": "orange", "Mamba": "purple", "UNO": "cyan",
+        }
+        
+        start_idx = 0
+        for name in valid_names:
+            length = len(latent_trajs[name])
+            traj_3d = pca_result[start_idx : start_idx + length]
+            start_idx += length
+            
+            color = colors_map.get(name, cm.jet(np.random.rand()))
+            style = '-' if name == "Ground Truth" else '--'
+            width = 2.0 if name == "Ground Truth" else 1.5
+            alpha = 0.9 if name == "Ground Truth" else 0.7
+            
+            ax.plot(traj_3d[:,0], traj_3d[:,1], traj_3d[:,2], 
+                    ls=style, color=color, lw=width, alpha=alpha, label=name)
+            
+            ax.scatter(traj_3d[0,0], traj_3d[0,1], traj_3d[0,2], marker='^', color=color, s=40) 
+            ax.scatter(traj_3d[-1,0], traj_3d[-1,1], traj_3d[-1,2], marker='o', color=color, s=40) 
+
+        ax.set_title(f"Latent Phase Space (Re={re_val})", 
+                    fontsize=12)
+        ax.set_xlabel(f"PC1 ({pca.explained_variance_ratio_[0]:.1%})")
+        ax.set_ylabel(f"PC2 ({pca.explained_variance_ratio_[1]:.1%})")
+        ax.set_zlabel(f"PC3 ({pca.explained_variance_ratio_[2]:.1%})")
+        ax.legend()
+        plt.tight_layout()
+        
+        fname = f"Re{re_val}_latent_dynamics.png"
+        out_path = os.path.join(save_dir, fname)
+        plt.savefig(out_path, dpi=400)
+        plt.close()
+        print(f"      Saved: {fname}")
+
+def run_exp1():
+    print("\n" + "="*80)
+    print(">>> Main Analysis Pipeline: 2D Navier-Stokes (Exp 1: Latent Dynamics)")
+    print("="*80)
+
+    # 1. Load Data
+    result = get_data_2d_diverse(CONFIG)
+    if len(result) == 3: 
+        _, test_data_dict, normalizer = result
+    else: 
+        _, test_data_dict = result; normalizer = None
+    
+    # [FIXED] 将字典格式的测试集混合成一个大的 Loader，以便 group_test_data_by_re 统一处理
+    all_test_x = []
+    all_test_y = []
+    all_test_p = []
+    
+    print(">>> Merging test data for grouping...")
+    for re, (tx, ty, tp) in test_data_dict.items():
+        all_test_x.append(tx)
+        all_test_y.append(ty)
+        all_test_p.append(tp)
+        
+    full_test_x = torch.cat(all_test_x).to(CONFIG["DEVICE"])
+    full_test_y = torch.cat(all_test_y).to(CONFIG["DEVICE"])
+    full_test_p = torch.cat(all_test_p).to(CONFIG["DEVICE"])
+    
+    # 创建一个包含所有混合 Re 数据的 DataLoader
+    merged_test_ds = TensorDataset(full_test_x, full_test_y, full_test_p)
+    merged_test_dl = DataLoader(merged_test_ds, batch_size=CONFIG["BATCH_SIZE"], shuffle=False)
+    
+    if normalizer: normalizer.cuda()
+
+    # 2. Define & Load Models
+    print("\n>>> Loading Trained Models...")
+    # 注意：这里需要先实例化对象
+    models_to_load = {
+        # "FNO": FNO2D(in_ch=1, out_ch=1, modes=4, width=380),            
+        # "DeepONet": DeepONet2D(CONFIG["NX"] , CONFIG["NY"] , width=1100 , in_ch=1, out_ch=1), 
+        # "UNO": UNO2D(in_ch=1, out_ch=1, width=200, modes=4),           
+        # "PINO": PINO2D(in_ch=1, out_ch=1, modes=12, width=128),        
+        # "WNO": WNO2D(in_ch=1, out_ch=1, width=1024),    
+        "LFO": LFO2D(in_ch=1, out_ch=1, width=88, modes=8, latent_ch=24),
+        # "Mamba": MambaNO2D(in_ch=1, out_ch=1, d_model=860, d_state=256, n_layers=1, H=CONFIG["NY"], W=CONFIG["NX"]),
+    }
+    
+    loaded_models = {}
+    
+    for name, model_instance in models_to_load.items():
+        # 手动加载权重逻辑
+        save_dir = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name)
+        weights_path = os.path.join(save_dir, "model_weights.pth")
+        if os.path.exists(weights_path):
+            try:
+                model_instance.load_state_dict(torch.load(weights_path, map_location=CONFIG["DEVICE"]))
+                model_instance.to(CONFIG["DEVICE"])
+                model_instance.eval()
+                loaded_models[name] = model_instance
+                print(f"   Success: Loaded {name}")
+            except Exception as e:
+                print(f"   Error loading {name}: {e}")
+        else:
+            print(f"   Skip {name}: No weights found.")
+
+    # 3. 执行实验一
+    if "LFO" in loaded_models:
+        run_exp1_latent_dynamics_2d(
+            models_dict=loaded_models, 
+            main_model_key="LFO", 
+            test_loader=merged_test_dl, # 传入合并后的 Loader
+            config=CONFIG,
+            normalizer=normalizer
+        )
+    else:
+        print("\n[Warning] 'LFO' model is missing. Skipping Exp 1.")
+
+# ==============================================================================
+# 12. 探究模型内部机理二 (Experiment 2): 2D Radial Energy Spectrum Analysis
+# ==============================================================================
+def compute_radial_spectrum_2d(u_field):
+    """
+    计算 2D 物理场的径向平均能谱 (Shell-averaged Energy Spectrum).
+    
+    Args:
+        u_field (np.array): [Batch, H, W] 或 [Batch, C, H, W]
+                            如果是多通道 (如 u,v)，计算动能谱 E = 0.5 * (u^2 + v^2)
+    Returns:
+        k_axis (np.array): 波数 k
+        E_k (np.array): 对应的能量 E(k)
+    """
+    # 1. 预处理维度与物理量
+    if u_field.ndim == 4: # [B, C, H, W]
+        # 如果是 2 通道 (u, v)，计算动能场 KE = 0.5*(u^2 + v^2)
+        if u_field.shape[1] == 2:
+            # complex fft input needs scalar field usually, or sum spectra later
+            # 这里先计算每个分量的谱然后相加，或者对向量场模做处理
+            # 标准做法：E_total(k) = E_u(k) + E_v(k)
+            # 简单起见，我们分别计算两个分量的 FFT，然后将功率谱相加
+            u = u_field[:, 0, :, :]
+            v = u_field[:, 1, :, :]
+            psd_u = np.abs(np.fft.fftshift(np.fft.fft2(u, axes=(-2,-1))))**2
+            psd_v = np.abs(np.fft.fftshift(np.fft.fft2(v, axes=(-2,-1))))**2
+            psd = 0.5 * (psd_u + psd_v) # Kinetic Energy density in Fourier space
+        else:
+            # 单通道 (如 Vorticity w)
+            w = u_field[:, 0, :, :]
+            psd = np.abs(np.fft.fftshift(np.fft.fft2(w, axes=(-2,-1))))**2
+    else: # [B, H, W]
+        psd = np.abs(np.fft.fftshift(np.fft.fft2(u_field, axes=(-2,-1))))**2
+
+    # 2. 对 Batch 维度取平均，得到平均功率谱
+    psd_avg = np.mean(psd, axis=0) # [H, W]
+    
+    H, W = psd_avg.shape
+    cx, cy = W // 2, H // 2
+    
+    # 3. 构建波数网格
+    # kx, ky range: [-cx, ..., W-cx-1], [-cy, ..., H-cy-1]
+    y, x = np.ogrid[-cy:H-cy, -cx:W-cx]
+    r_grid = np.sqrt(x**2 + y**2)
+    
+    # 4. 径向分桶 (Binning)
+    # 半径范围: 1 到 min_edge/2
+    max_r = min(H, W) // 2
+    bins = np.arange(0.5, max_r + 0.5, 1.0) # centered at 1, 2, 3...
+    
+    # 使用 statistic='sum' 计算壳层积分 (Shell Integration)
+    # E(k) = sum(PSD) inside the ring k <= |k'| < k+1
+    # 物理上：E(k) ~ 2*pi*k * PSD_avg(k)
+    flat_r = r_grid.flatten()
+    flat_psd = psd_avg.flatten()
+    
+    E_k, bin_edges, _ = scipy.stats.binned_statistic(
+        flat_r, flat_psd, statistic='sum', bins=bins
+    )
+    
+    k_axis = (bin_edges[:-1] + bin_edges[1:]) / 2
+    
+    return k_axis, E_k
+
+def run_exp2_spectral_analysis_2d(models_dict, test_loader, config, normalizer):
+    """
+    [Refactored] 按 Re 分组计算径向能谱分析 (Radial Energy Spectrum)。
+    """
+    print(f"\n>>> [Part 12] Running 2D Radial Spectrum Analysis (Stratified by Re)...")
+    
+    save_dir = os.path.join(config["RESULT_DIR"], "figures", "exp2_spectrum")
+    os.makedirs(save_dir, exist_ok=True)
+    
+    # 1. 数据分组
+    grouped_data = group_test_data_by_re(test_loader, config, max_samples=1)
+    
+    # 2. 遍历每个 Re 工况
+    for re_val, data_batch in grouped_data.items():
+        print(f"   --- Analyzing Spectrum for Re={re_val} ---")
+        
+        u_batch = data_batch['x'] # [N, T, C, H, W]
+        p_batch = data_batch['p'] # [N, 2]
+        p_batch = preprocess_physics_params(p_batch, log=True)
+        
+        # 取最后时刻 T
+        u_true_final = u_batch[:, -1].cpu().numpy()
+        
+        spectral_results = {}
+        
+        # A. Ground Truth Spectrum (Average over batch)
+        E_gt_list = []
+        k_axis = None
+        for i in range(len(u_true_final)):
+            k_axis, E_i = compute_radial_spectrum_2d(u_true_final[i])
+            E_gt_list.append(E_i)
+        spectral_results["Ground Truth"] = np.mean(np.stack(E_gt_list), axis=0)
+        
+        # B. Models Predictions Spectrum
+        u0_norm = normalizer.encode(u_batch[:, 0])
+        
+        for name, model in models_dict.items():
+            model.eval()
+            try:
+                with torch.no_grad():
+                    if "LFO" in name:
+                        steps = config["NT"]
+                        preds_seq = model.inference(u0_norm, p_batch, steps)
+                        final_pred_norm = preds_seq[:, -1]
+                    else:
+                        curr = u0_norm
+                        for _ in range(config["NT"]):
+                            curr = model(curr, p_batch)
+                        final_pred_norm = curr
+                    
+                    u_pred_phys = normalizer.decode(final_pred_norm).cpu().numpy()
+                    
+                    E_model_list = []
+                    for i in range(len(u_pred_phys)):
+                        _, E_i = compute_radial_spectrum_2d(u_pred_phys[i])
+                        E_model_list.append(E_i)
+                    
+                    spectral_results[name] = np.mean(np.stack(E_model_list), axis=0)
+                    
+            except Exception as e:
+                print(f"      [Warning] Model {name} failed on Re={re_val}: {e}")
+        
+        # C. Visualization
+        plt.figure(figsize=(10, 8))
+        colors = {
+            "Ground Truth": "black", 
+            "LFO": "red", 
+            "FNO": "blue", 
+            "DeepONet": "green", 
+            "WNO": "orange", 
+            "Mamba": "purple", 
+            "UNO": "cyan",
+            "LFO_inter": "magenta",
+        }
+        
+        for name, E_k in spectral_results.items():
+            color = colors.get(name, "gray")
+            lw = 2.5 if name == "Ground Truth" else 1.5
+            ls = '-' if name == "Ground Truth" else '--'
+            alpha = 1.0 if name == "Ground Truth" else 0.8
+            max_k_idx = len(k_axis)
+            plt.loglog(k_axis[:max_k_idx], E_k[:max_k_idx], label=name, color=color, linewidth=lw, linestyle=ls, alpha=alpha)
+
+        # 参考线 k^-3
+        if len(k_axis) > 10:
+            ref_indices = slice(4, 15)
+            ref_k = k_axis[ref_indices]
+            ref_val = spectral_results["Ground Truth"][int(np.mean(range(4,15)))]
+            ref_E = ref_val * (ref_k / ref_k[len(ref_k)//2]) ** (-3.0)
+            plt.loglog(ref_k, ref_E, 'k:', linewidth=1.5, label=r"$k^{-3}$ Ref")
+
+        plt.title(f"Energy Spectrum (t=Final)(Re={re_val})", fontsize=14)
+        plt.xlabel("Wavenumber $k$"); plt.ylabel("Energy Density $E(k)$")
+        plt.grid(True, which="both", ls="--", alpha=0.4); plt.legend()
+        
+        # [KEY] Save with prefix
+        fname = f"Re{re_val}_energy_spectrum.png"
+        out_path = os.path.join(save_dir, fname)
+        plt.savefig(out_path, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"      Saved: {fname}")
+
+def run_exp2():
+    print("\n" + "="*80)
+    print(">>> Main Analysis Pipeline: 2D Navier-Stokes (Exp 2: Energy Spectrum)")
+    print("="*80)
+
+    # 1. Load Data
+    result = get_data_2d_diverse(CONFIG)
+    if len(result) == 3: 
+        _, test_data_dict, normalizer = result
+    else: 
+        _, test_data_dict = result; normalizer = None
+    
+    # [FIXED] 合并数据
+    all_test_x = []
+    all_test_y = []
+    all_test_p = []
+    
+    print(">>> Merging test data for grouping...")
+    for re, (tx, ty, tp) in test_data_dict.items():
+        all_test_x.append(tx)
+        all_test_y.append(ty)
+        all_test_p.append(tp)
+        
+    full_test_x = torch.cat(all_test_x).to(CONFIG["DEVICE"])
+    full_test_y = torch.cat(all_test_y).to(CONFIG["DEVICE"])
+    full_test_p = torch.cat(all_test_p).to(CONFIG["DEVICE"])
+    
+    merged_test_ds = TensorDataset(full_test_x, full_test_y, full_test_p)
+    merged_test_dl = DataLoader(merged_test_ds, batch_size=CONFIG["BATCH_SIZE"], shuffle=False)
+    
+    if normalizer: normalizer.cuda()
+
+    # 2. Define & Load Models
+    print("\n>>> Loading Trained Models...")
+    models_to_load = {
+        # "FNO": FNO2D(in_ch=1, out_ch=1, modes=4, width=380),            
+        # "DeepONet": DeepONet2D(CONFIG["NX"] , CONFIG["NY"] , width=1100 , in_ch=1, out_ch=1), 
+        # "UNO": UNO2D(in_ch=1, out_ch=1, width=200, modes=4),           
+        # "PINO": PINO2D(in_ch=1, out_ch=1, modes=12, width=128),        
+        # "WNO": WNO2D(in_ch=1, out_ch=1, width=1024),    
+        "LFO": LFO2D(in_ch=1, out_ch=1, width=88, modes=8, latent_ch=24),
+        # "Mamba": MambaNO2D(in_ch=1, out_ch=1, d_model=860, d_state=256, n_layers=1, H=CONFIG["NY"], W=CONFIG["NX"]),
+    }
+    
+    loaded_models = {}
+    for name, model_instance in models_to_load.items():
+        save_dir = os.path.join(CONFIG["RESULT_DIR"], "checkpoints", name)
+        weights_path = os.path.join(save_dir, "model_weights.pth")
+        if os.path.exists(weights_path):
+            try:
+                model_instance.load_state_dict(torch.load(weights_path, map_location=CONFIG["DEVICE"],weights_only=True))
+                model_instance.to(CONFIG["DEVICE"])
+                model_instance.eval()
+                loaded_models[name] = model_instance
+            except: pass
+
+    # 3. 执行实验二
+    run_exp2_spectral_analysis_2d(loaded_models, merged_test_dl, CONFIG, normalizer)
+
 if __name__ == "__main__":
     train(trained = True)
     train_roll(trained = True)
+    run_ablation_vector_field_2d(trained = False)
+    run_exp1()
+    run_exp2()
     # re_evaluate_only(CONFIG)
     # test()
